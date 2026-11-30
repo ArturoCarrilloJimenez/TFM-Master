@@ -10,8 +10,8 @@ El entorno completo del proyecto se reproduce de forma determinista mediante \te
 # Clonar repositorio e instalar dependencias exactas
 git clone https://github.com/ArturoCarrilloJimenez/TFM-Master.git
 cd TFM-Master
-uv sync
+uv sync --dev
 
-# Ejecutar la suite completa de pruebas unitarias
+# Ejecutar la suite completa de pruebas unitarias (141 tests)
 uv run pytest src/test/ --cov=src --cov-report=term-missing
 \end{lstlisting}

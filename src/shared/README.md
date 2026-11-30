@@ -11,30 +11,31 @@ Este paquete agrupa las utilidades compartidas, estándares de observabilidad y 
 ```mermaid
 flowchart TD
     subgraph Consumers ["Módulos Consumidores"]
-        A1["src/articulos/ (ETL Multisource & Categorizador)"]
-        A2["src/mercado/ (Yahoo Finance Extractor)"]
-        A3["src/sec/ (SEC EDGAR Adapter & ETL)"]
-        A4["src/infrastructure/ (Storage & Scraper)"]
-        A5["src/notebooks/ (Exploratorios EDA)"]
+        A1["src/articulos/ (Bronze, Categorizador, Sentimiento & Silver)"]
+        A2["src/mercado/ (Bronze & Silver Stocks + Macro)"]
+        A3["src/sec/ (SEC EDGAR Adapter, ETL 8-K & Clasificador)"]
+        A4["src/infrastructure/ (Storage, Compaction & Scraper)"]
+        A5["scripts/ & src/notebooks/ (Figuras Memoria & EDA)"]
     end
 
     subgraph Shared ["src/shared/ (Recursos Transversales)"]
-        L["logging.py<br/><b>Logger Estructurado</b><br/>(Colores ANSI + Contexto JSON)"]
-        T["tickets.py<br/><b>Catálogo Canónico US Big 6</b><br/>(Ticker, CIK oficial, Razón Social, Aliases)"]
+        L["logging.py<br/><b>Logger Estructurado</b><br/>(ANSI + JSON + CWE-117)"]
+        T["tickets.py<br/><b>Catálogo Canónico US Big 6</b><br/>(Ticker, CIK, Razón Social, Aliases)"]
+        I["ids.py<br/><b>IDs & Hashes SHA-256</b><br/>(record_id, cat_hash, input_hash)"]
+        C["parquet_cache.py<br/><b>Caché Dual Parquet ZSTD</b><br/>(Disco Local + Cloudflare R2)"]
+        P["plot_style.py<br/><b>Estilo Editorial Memoria</b><br/>(Paleta, Tipografía, PDF/PNG 300 DPI)"]
     end
 
-    A1 --> L
-    A1 --> T
-    A2 --> T
-    A3 --> L
-    A3 --> T
+    A1 --> L & T & I & C
+    A2 --> L & T
+    A3 --> L & T
     A4 --> L
-    A5 --> T
+    A5 --> T & P
 
     classDef consumer fill:#1E293B,stroke:#38BDF8,stroke-width:2px,color:#F8FAFC;
     classDef shared fill:#064E3B,stroke:#10B981,stroke-width:2px,color:#F8FAFC;
     class A1,A2,A3,A4,A5 consumer;
-    class L,T shared;
+    class L,T,I,C,P shared;
 ```
 
 ---
@@ -43,7 +44,7 @@ flowchart TD
 
 ### 1. Observabilidad y Logging Estructurado (`logging.py`)
 
-Proporciona la clase `Logger`, que reemplaza el uso de `print()` por logs enriquecidos con niveles de severidad (`INFO`, `WARNING`, `ERROR`, `DEBUG`), marcas de tiempo exactas, colores ANSI en terminal y soporte para **contexto JSON estructurado**.
+Proporciona la clase `Logger`, que reemplaza el uso de `print()` por logs enriquecidos con niveles de severidad (`INFO`, `WARNING`, `ERROR`, `DEBUG`), marcas de tiempo exactas, colores ANSI en terminal, **sanitización CRLF contra inyección de logs (CWE-117)** y soporte para **contexto JSON estructurado**.
 
 #### 🎯 ¿Por qué usar `Logger` en lugar de `print()`?
 * **Nivel de severidad configurable**: Permite filtrar trazas sin modificar el código.
@@ -109,6 +110,31 @@ import pandas as pd
 df = pd.DataFrame({"ticker": ["JPM", "BAC", "GS"]})
 df["company_name"] = df["ticker"].map(lambda t: TICKETS.get(t, {}).get("name", ""))
 ```
+
+---
+
+### 3. Identificadores Deterministas y Hashes de Caché (`ids.py`)
+
+Centraliza la generación de claves SHA-256 inmutables para trazabilidad e idempotencia entre Bronze, Silver y los motores NLP/LLM:
+
+* `generar_record_id(ticker, date, title)`: clave primaria determinista de 24 hex (96 bits) para registros Bronze/Silver.
+* `generar_categorizer_hash(ticker, title, article, ...)`: clave SHA-256 de caché para el Gatekeeper semántico (`cat_hash`), evitando recomputar embeddings CPU sobre artículos ya clasificados.
+* `generar_input_hash(ticker, model, prompt_version, contexto)`: clave SHA-256 de caché para inferencia de sentimiento LLM (`input_hash`), reduciendo costes de API mediante deduplicación exacta.
+
+---
+
+### 4. Caché Dual Parquet ZSTD Local + R2 (`parquet_cache.py`)
+
+Orquesta la lectura/escritura resiliente con *fallback* automático entre disco local y Cloudflare R2 reutilizando exclusivamente `get_compactor()` y `get_storage_repository()`:
+
+* `cargar_parquet_local_o_r2(local_path, s3_key)` / `guardar_parquet_local_y_r2(rows, local_path, s3_key)`
+* `cargar_parquet_cache(key_col, local_path, s3_key)` / `guardar_parquet_cache(cache_map, local_path, s3_key)`
+
+---
+
+### 5. Estilo Editorial Unificado para Figuras (`plot_style.py`)
+
+Alinea todas las gráficas de Matplotlib/Seaborn generadas para la memoria LaTeX (`docs/memoria/main.tex`) con una única paleta cromática institucional (`COLORES_TEMA`, `PALETA_BANCOS`), tipografía `Segoe UI`, dimensiones estándar (`FIGSIZE_SINGLE`, `FIGSIZE_DOUBLE`) y exportación vectorial `.pdf` + `.png` a `300 DPI` (`aplicar_estilo_memoria()`).
 
 ---
 

@@ -5,11 +5,13 @@ uniformidad visual en toda la memoria y adherencia a los principios KISS y DRY.
 """
 
 import asyncio
+import math
 from pathlib import Path
 import sys
 
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FuncFormatter
+import numpy as np
 import pandas as pd
 
 PROJ_ROOT = Path(__file__).resolve().parent.parent
@@ -340,6 +342,198 @@ def generar_figura_gatekeeper_silver(df_silver: pd.DataFrame) -> None:
     logger.info(f"Generada figura: {pdf_p.name} + {png_p.name}")
 
 
+def generar_figura_silver_mercado(df_stocks: pd.DataFrame, df_macro: pd.DataFrame) -> None:
+    """Genera la figura dual de Capa Silver Mercado: colas pesadas vs. Normal y túnel 80% por decil VIX."""
+    stocks = df_stocks.copy()
+    macro = df_macro.copy()
+    stocks["session_date"] = pd.to_datetime(stocks["session_date"])
+    macro["session_date"] = pd.to_datetime(macro["session_date"])
+
+    # Calcular retorno t+1 por banco antes de filtrar 2010-2023 para alinear VIX_t -> |r_{t+1}|
+    stocks = stocks.sort_values(["ticker", "session_date"])
+    stocks["next_log_ret"] = stocks.groupby("ticker")["log_ret_1d"].shift(-1)
+
+    panel = stocks.merge(macro[["session_date", "vix_close"]], on="session_date", how="inner")
+    panel = panel[(panel["session_date"] >= "2010-01-01") & (panel["session_date"] <= "2023-12-31")].copy()
+
+    fig, axes = plt.subplots(1, 2, figsize=FIGSIZE_DOUBLE)
+
+    # Panel izquierdo: Distribución empírica de log_ret_1d (%) frente a Normal teórica
+    ret_pct = panel["log_ret_1d"].dropna().to_numpy(dtype=float) * 100.0
+    mu = float(np.mean(ret_pct))
+    sigma = float(np.std(ret_pct, ddof=1))
+    kurt = float(pd.Series(ret_pct).kurt())  # exceso de curtosis (Fisher)
+
+    bins = np.linspace(-8.0, 8.0, 85)
+    axes[0].hist(
+        np.clip(ret_pct, -8.0, 8.0),
+        bins=bins,
+        density=True,
+        color=COLORES_TEMA["cyan"],
+        alpha=0.55,
+        edgecolor="white",
+        linewidth=0.3,
+        label=f"Empírica US Big 6 (exceso curtosis = {kurt:.1f})".replace(".", ","),
+    )
+    xs = np.linspace(-8.0, 8.0, 400)
+    normal_pdf = (1.0 / (sigma * math.sqrt(2.0 * math.pi))) * np.exp(-0.5 * ((xs - mu) / sigma) ** 2)
+    axes[0].plot(
+        xs,
+        normal_pdf,
+        color=COLORES_TEMA["coral"],
+        linestyle="--",
+        linewidth=1.8,
+        label=f"Normal teórica ($\\sigma = {sigma:.2f}\\%$)".replace(".", ","),
+    )
+    q10, q90 = float(np.percentile(ret_pct, 10)), float(np.percentile(ret_pct, 90))
+    axes[0].axvline(q10, color=COLORES_TEMA["navy"], linestyle=":", linewidth=1.2)
+    axes[0].axvline(q90, color=COLORES_TEMA["navy"], linestyle=":", linewidth=1.2, label="Cuantiles empíricos [10%, 90%]")
+    axes[0].set_title("Retornos diarios US Big 6 vs. Normal (2010–2023)")
+    axes[0].set_xlabel("Retorno logarítmico diario (%)")
+    axes[0].set_ylabel("Densidad")
+    axes[0].set_xlim(-8.0, 8.0)
+    axes[0].legend(loc="upper right", fontsize=7.4, frameon=True, framealpha=0.92)
+
+    # Panel derecho: Ancho empírico del túnel 80% (q90 - q10 en t+1) por decil de VIX_t
+    panel_vix = panel.dropna(subset=["vix_close", "next_log_ret"]).copy()
+    panel_vix["vix_decil"] = pd.qcut(panel_vix["vix_close"], q=10, labels=[f"D{i}" for i in range(1, 11)])
+    resumen_vix = (
+        panel_vix.groupby("vix_decil", observed=True)["next_log_ret"]
+        .agg(
+            q10=lambda s: float(np.percentile(s, 10)) * 100.0,
+            q90=lambda s: float(np.percentile(s, 90)) * 100.0,
+        )
+        .reset_index()
+    )
+    resumen_vix["ancho_tunel"] = resumen_vix["q90"] - resumen_vix["q10"]
+
+    x_dec = list(range(len(resumen_vix)))
+    colores_dec = [
+        COLORES_TEMA["teal"] if i < 3 else (COLORES_TEMA["cyan"] if i < 7 else COLORES_TEMA["coral"])
+        for i in x_dec
+    ]
+    bars = axes[1].bar(
+        x_dec,
+        resumen_vix["ancho_tunel"],
+        color=colores_dec,
+        edgecolor="white",
+        linewidth=0.6,
+        width=0.68,
+    )
+    for idx_b, b in enumerate(bars):
+        h = b.get_height()
+        if idx_b in (0, 4, 9):
+            axes[1].text(
+                b.get_x() + b.get_width() / 2,
+                h + 0.22,
+                f"{h:.2f}%".replace(".", ","),
+                ha="center",
+                va="bottom",
+                fontsize=7.6,
+                color=COLORES_TEMA["navy"],
+                fontweight="semibold",
+            )
+    axes[1].set_title("Ancho del túnel 80% ($q_{0,90} - q_{0,10}$) según decil de VIX")
+    axes[1].set_xlabel("Decil de volatilidad implícita ($\\mathrm{VIX}_t$, de calma D1 a estrés D10)")
+    axes[1].set_ylabel("Amplitud empírica en $t+1$ (%)")
+    axes[1].set_xticks(x_dec)
+    axes[1].set_xticklabels(resumen_vix["vix_decil"].tolist(), fontsize=8.2)
+    axes[1].set_ylim(0, float(resumen_vix["ancho_tunel"].max()) * 1.18)
+
+    fig.tight_layout(w_pad=2.4)
+    pdf_p, png_p = guardar_figura(fig, FIGURES_DIR / "silver_mercado_eda")
+    logger.info(
+        f"Generada figura: {pdf_p.name} + {png_p.name} "
+        f"(curtosis={kurt:.2f}, VIX D1={resumen_vix['ancho_tunel'].iloc[0]:.2f}%, "
+        f"D10={resumen_vix['ancho_tunel'].iloc[-1]:.2f}%)"
+    )
+
+
+def generar_figura_silver_sentimiento(df_silver: pd.DataFrame, df_stocks: pd.DataFrame) -> None:
+    """Genera la figura dual de validación de sentimiento: Ground Truth (N=143) y spread diario vs. yfinance."""
+    fig, axes = plt.subplots(1, 2, figsize=FIGSIZE_DOUBLE)
+
+    # Panel izquierdo: Comparativa sobre Ground Truth manual (N=143)
+    modelos = ["ProsusAI/\nFinBERT", "DeBERTa-v3\nABSA", "Claude Haiku 5.5\n(dirigido al ticker)"]
+    accuracies = [60.1, 64.3, 88.8]
+    inversiones = [13, 4, 1]
+    colores_mod = [COLORES_TEMA["muted"], COLORES_TEMA["cyan"], COLORES_TEMA["navy"]]
+
+    x_m = list(range(len(modelos)))
+    bars_m = axes[0].bar(x_m, accuracies, color=colores_mod, edgecolor="white", linewidth=0.7, width=0.52)
+    for b, acc, inv in zip(bars_m, accuracies, inversiones):
+        h = b.get_height()
+        lbl_inv = "1 inv. grave" if inv == 1 else f"{inv} inv. graves"
+        acc_txt = f"{acc:.1f}%".replace(".", ",")
+        axes[0].text(
+            b.get_x() + b.get_width() / 2,
+            h + 2.0,
+            f"{acc_txt}\n({lbl_inv})",
+            ha="center",
+            va="bottom",
+            fontsize=7.6,
+            color=COLORES_TEMA["navy"],
+            fontweight="semibold",
+        )
+    axes[0].set_title("Validación Ground Truth manual (N = 143)")
+    axes[0].set_ylabel("Exactitud (%)")
+    axes[0].set_xticks(x_m)
+    axes[0].set_xticklabels(modelos, fontsize=8.2)
+    axes[0].set_ylim(0, 112)
+
+    # Panel derecho: Validación económica externa frente a yfinance (retorno medio diario en bps)
+    art = df_silver[["ticker", "date", "sentiment_label"]].copy()
+    art["session_date"] = pd.to_datetime(art["date"].astype(str).str.slice(0, 10), errors="coerce")
+    mkt = df_stocks[["ticker", "session_date", "log_ret_1d"]].copy()
+    mkt["session_date"] = pd.to_datetime(mkt["session_date"])
+
+    cruce = art.merge(mkt, on=["ticker", "session_date"], how="inner").dropna(subset=["log_ret_1d", "sentiment_label"])
+    resumen_sent = (
+        cruce.groupby("sentiment_label")["log_ret_1d"]
+        .agg(media_bps=lambda s: float(s.mean()) * 10000.0, n="count")
+        .reindex([-1, 0, 1])
+    )
+    vals_bps = resumen_sent["media_bps"].tolist()
+    counts_sent = resumen_sent["n"].tolist()
+    etiquetas_s = [
+        f"Negativo (-1)\n(n={_fmt_miles(counts_sent[0], 0)})",
+        f"Neutro (0)\n(n={_fmt_miles(counts_sent[1], 0)})",
+        f"Positivo (+1)\n(n={_fmt_miles(counts_sent[2], 0)})",
+    ]
+    colores_s = [COLORES_TEMA["coral"], COLORES_TEMA["muted"], COLORES_TEMA["teal"]]
+
+    x_s = list(range(3))
+    bars_s = axes[1].bar(x_s, vals_bps, color=colores_s, edgecolor="white", linewidth=0.7, width=0.52)
+    axes[1].axhline(0.0, color=COLORES_TEMA["slate"], linewidth=0.9)
+    for b, v in zip(bars_s, vals_bps):
+        offset = 6.0 if v >= 0 else -11.0
+        va = "bottom" if v >= 0 else "top"
+        signo = "+" if v > 0 else ""
+        axes[1].text(
+            b.get_x() + b.get_width() / 2,
+            v + offset,
+            f"{signo}{v:.1f} bps".replace(".", ","),
+            ha="center",
+            va=va,
+            fontsize=8.0,
+            color=COLORES_TEMA["navy"],
+            fontweight="semibold",
+        )
+    spread_bps = vals_bps[2] - vals_bps[0]
+    spread_txt = f"+{spread_bps:.1f}".replace(".", ",")
+    axes[1].set_title(f"Retorno diario medio vs. sentimiento (spread {spread_txt} bps)")
+    axes[1].set_ylabel("Retorno logarítmico medio (puntos básicos)")
+    axes[1].set_xticks(x_s)
+    axes[1].set_xticklabels(etiquetas_s, fontsize=8.0)
+    ymin = min(vals_bps) * 1.45 if min(vals_bps) < 0 else -20.0
+    ymax = max(vals_bps) * 1.38 if max(vals_bps) > 0 else 20.0
+    axes[1].set_ylim(ymin, ymax)
+
+    fig.tight_layout(w_pad=2.4)
+    pdf_p, png_p = guardar_figura(fig, FIGURES_DIR / "silver_sentimiento_validacion")
+    logger.info(f"Generada figura: {pdf_p.name} + {png_p.name} (spread={spread_bps:+.1f} bps, n={len(cruce):,})")
+
+
 async def main() -> None:
     """Orquesta la regeneración uniforme de todas las figuras de la memoria."""
     aplicar_estilo_memoria()
@@ -355,6 +549,11 @@ async def main() -> None:
 
     df_silver = await _cargar_parquet_df("processed/huggingface/multisource_bancos_2010_2023.parquet")
     generar_figura_gatekeeper_silver(df_silver)
+
+    df_stocks_silver = await _cargar_parquet_df("processed/yfinance/stocks_2009_2023.parquet")
+    df_macro_silver = await _cargar_parquet_df("processed/yfinance/macro_2009_2023.parquet")
+    generar_figura_silver_mercado(df_stocks_silver, df_macro_silver)
+    generar_figura_silver_sentimiento(df_silver, df_stocks_silver)
     logger.info("Todas las figuras editoriales de la memoria han sido regeneradas.")
 
 
