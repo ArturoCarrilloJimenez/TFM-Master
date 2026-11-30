@@ -52,15 +52,30 @@ El archivo `settings.py` expone los siguientes atributos con tipado fuerte:
 ### 1. Almacenamiento S3 / Cloudflare R2
 * `settings.aws_access_key_id`: Token / Access Key de Cloudflare R2 o AWS.
 * `settings.aws_secret_access_key`: Secret Key de Cloudflare R2 o AWS.
-* `settings.s3_endpoint_url`: URL del endpoint S3 (ej. `https://<account_id>.eu.r2.cloudflarestorage.com` o `http://localhost:9000`).
+* `settings.default_region_aws`: Región AWS por defecto (`"us-east-1"`).
+* `settings.s3_endpoint_url`: URL del endpoint S3 (ej. `https://<account_id>.r2.cloudflarestorage.com` o `http://localhost:9000`).
 * `settings.s3_bucket_name`: Bucket analítico de destino del TFM (ej. `tfm-master-prediccion-bancos-usa`).
+* `settings.scraper_s3_bucket_name`: Bucket origen donde `WebScrapingDistributed` deposita los ficheros crudos/compactados (`"scraping-data-lake"`).
 * `settings.s3_prefix_raw_data`: Prefijo base para la capa cruda del Data Lake (por defecto `"raw-data"`).
-* `settings.s3_region`: Región S3 configurada (por defecto `"us-east-1"` o `"auto"` para Cloudflare R2).
+* `settings.s3_region`: Región S3 configurada (por defecto `default_region_aws` o `"auto"` para Cloudflare R2).
 
 ### 2. Scraping Distribuido (`WebScrapingDistributed`)
 * `settings.scraper_api_url`: URL base de la API Producer (ej. `https://webscraping-distributed.duckdns.org`).
 * `settings.scraper_basic_auth_user`: Usuario HTTP Basic Auth para el proxy inverso.
 * `settings.scraper_basic_auth_password`: Contraseña HTTP Basic Auth.
+
+### 3. Motor de Sentimiento LLM — Anthropic (Claude)
+* `settings.anthropic_api_key`: Clave API de Anthropic (`sk-ant-...`).
+* `settings.claude_model_default`: Modelo Claude por defecto para inferencia de sentimiento (`"claude-haiku-5-5"`).
+* `settings.anthropic_api_version`: Versión de cabecera de la API (`"2023-06-01"`).
+* `settings.anthropic_prompt_version`: Versión del *System Prompt* institucional (`"v1_en"`), integrada en el `input_hash` de caché.
+* `settings.anthropic_batch_size`: Tamaño de lote para envío concurrente/batch (`10`).
+
+### 4. Proveedores LLM Opcionales (Benchmark)
+* `settings.openai_api_key`: Clave API de OpenAI (opcional, comparativas de benchmark).
+* `settings.gemini_api_key`: Clave API de Google AI Studio (opcional).
+* `settings.gemini_model`: Modelo Gemini de benchmark (`"gemini-3.1-flash-lite"`).
+* `settings.xai_api_key`: Clave API de xAI / Grok (opcional).
 
 ---
 
