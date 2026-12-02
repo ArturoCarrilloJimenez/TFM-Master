@@ -1,0 +1,171 @@
+\chapter{Auditoría Exploratoria y Preprocesamiento (Capa Silver)}
+
+\section{Análisis exploratorio y Capa Silver atómica de mercado}
+El análisis empírico previo de las series bursátiles de los seis bancos estadounidenses (\texttt{yfinance\_\allowbreak transformaciones\_\allowbreak silver\_\allowbreak analisis.ipynb}) y el cumplimiento estricto de los contratos de la arquitectura Medallion fundamentaron cinco decisiones de diseño implementadas en \texttt{src/mercado/\allowbreak etl\_silver.py} (\texttt{MercadoSilverETL}):
+
+\begin{enumerate}
+    \item \textbf{Principio de atomicidad en Capa Silver:} Para evitar acoplar la capa refinada a un único horizonte predictivo, \texttt{processed/yfinance/} almacena exclusivamente \textbf{registros diarios 1 a 1 validados y conformados} (sin ventanas móviles, sin agregaciones \textit{cross-sectional} ni variables objetivo $y_{t+1}$). Todo el cálculo \textit{rolling} (\texttt{rv\_20d}, \texttt{Garman-Klass}, \texttt{NATR}, \texttt{beta\_60d}) se reserva estrictamente a la Capa Gold, apoyándose en el año de \textit{warm-up} 2009.
+    \item \textbf{Ajuste coherente por dividendos sobre OHLC (\texttt{auto\_adjust=False}):} Se comprobó que \texttt{yfinance} ajusta \texttt{adj\_close} por dividendos, pero mantiene \texttt{open}, \texttt{high} y \texttt{low} en términos nominales, introduciendo saltos artificiales de entre $-30$ y $-80$\,bps en los días ex-dividendo. Silver deriva el factor $f_t = \text{adj\_close}_t / \text{close}_t$, proyecta \texttt{adj\_open}, \texttt{adj\_high} y \texttt{adj\_low} de forma consistente y marca explícitamente los \textbf{319 días ex-dividendo} (\texttt{is\_ex\_dividend}) tras validar la integridad OHLCV ($H \ge \max(O, C) \ge \min(O, C) \ge L$, volumen $> 0$).
+    \item \textbf{Métricas atómicas de sesión y microestructura bancaria:} Sobre los precios ajustados se calculan el retorno logarítmico diario (\texttt{log\_ret\_1d}), el salto nocturno (\texttt{overnight\_gap}, que explica entre el \textbf{33\,\% y el 42\,\%} de la varianza diaria y absorbe noticias \textit{afterhours}/\textit{premarket}), el retorno intradía (\texttt{intraday\_ret}), el \textit{Close Location Value} (\texttt{clv} $\in [-1, 1]$) y atributos del calendario NYSE (\texttt{day\_of\_week}, \texttt{days\_since\_prev\_session} ---donde los lunes y puentes de 3--4 días elevan el salto nocturno absoluto medio de 75 a 85--97\,bps---, \texttt{is\_month\_end} e \texttt{is\_quarter\_end}).
+    \item \textbf{Prevención de \textit{ticker leakage} y leptocurtosis empírica:} El diagnóstico ANOVA evidenció que los niveles nominales en bruto identifican directamente al banco ($\eta^2 = 0{,}74$ en \texttt{close} y $\eta^2 = 0{,}47$ en \texttt{volume}), por lo que se conservan en Silver solo como referencia de auditoría y visualización, quedando prohibida su entrada directa al modelo ML. Asimismo, los retornos diarios presentan \textbf{colas pesadas} (exceso de curtosis entre 8 y 10,5 frente a 0 en una distribución Normal), confirmando la idoneidad de la Regresión Cuantílica frente a modelos gaussianos (Figura~\ref{fig:silver_mercado_eda}, izquierda).
+    \item \textbf{Pivote macroeconómico causal (\texttt{processed/yfinance/\allowbreak macro\_2009\_2023.parquet}):} Los cuatro \textit{benchmarks} diarios (\texttt{\^{}VIX}, \texttt{\^{}GSPC}, \texttt{\^{}TNX}, \texttt{\^{}IRX}) se alinean 1:1 al calendario de 3.774 sesiones NYSE aplicando \textit{forward-fill} (\texttt{ffill}) estrictamente causal sobre los dos festivos exclusivos del mercado de bonos (0 huecos y 0 fuga de futuro), derivando la pendiente de la curva de tipos (\texttt{term\_spread\_10y\_3m} $= \text{TNX} - \text{IRX}$). Empíricamente, el nivel del VIX demostró ser un termómetro directo del riesgo bancario: al pasar del decil~1 (calma) al decil~10 (estrés), la amplitud real del túnel del 80\,\% ($q_{0{,}90} - q_{0{,}10}$ en $t+1$) se triplica, pasando de \textbf{2,65\,\% a 8,55\,\%} (Figura~\ref{fig:silver_mercado_eda}, derecha).
+\end{enumerate}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/silver_mercado_eda.pdf}
+    \caption{Auditoría empírica de la Capa Silver de Mercado (US Big 6, 2010--2023): distribución de retornos logarítmicos diarios frente a una Normal teórica evidenciando colas pesadas (izquierda) y ensanchamiento del túnel empírico del 80\,\% en $t+1$ según el decil de volatilidad implícita $\mathrm{VIX}_t$ (derecha).}
+    \label{fig:silver_mercado_eda}
+\end{figure}
+
+\section{Gatekeeper Semántico Few-Shot y poda de ruido}
+La auditoría inicial de las 89.846 noticias en Capa Bronze evidenció tres patologías estructurales propias de los agregadores financieros: contaminación multi-\textit{ticker} (\textit{ticker bleed}), un 25,61\,\% de noticias huérfanas sin cuerpo (23.010 registros) y colisiones de subcadenas en \textit{tickers} de dos letras (\texttt{GS}, \texttt{MS}). Pasar este volumen crudo al motor de sentimiento diluiría la señal corporativa y multiplicaría el coste de inferencia. Por ello, se diseñó un filtro semántico previo (\textbf{Gatekeeper}) en \texttt{src/articulos/models/categorizador/} tras comparar sistemáticamente los dos paradigmas transversales de clasificación sin entrenamiento supervisado:
+
+\begin{itemize}
+    \item \textbf{Clasificación \textit{Zero-Shot} vía inferencia de lenguaje natural (NLI / \textit{Cross-Encoder}):} Introducida por Yin, Hay y Roth~\cite{yin2019zeroshot}, reformula la clasificación temática como un problema de implicación textual sobre modelos entrenados en \textit{MultiNLI}~\cite{williams2018mnli} (en nuestro piloto, \texttt{distilbert-base-uncased-mnli}~\cite{sanh2019distilbert}). El modelo concatena cada documento con cada hipótesis de clase (\texttt{[CLS] texto [SEP] hipótesis}) y evalúa la probabilidad de implicación mediante atención cruzada. Aunque resulta flexible, su coste escala como $O(N \cdot K)$ pasadas completas del \textit{Transformer} y mostró un \textbf{colapso sistemático hacia la categoría \texttt{legal}} debido al sesgo léxico del vocabulario regulatorio compartido en prensa financiera.
+    \item \textbf{\textit{Bi-Encoder} con Redes Prototípicas \textit{Few-Shot}:} Combina los \textit{Sentence Embeddings} siameses propuestos por Reimers y Gurevych~\cite{reimers2019sbert} sobre un modelo ligero destilado (\texttt{all-MiniLM-L6-v2}~\cite{wang2020minilm}, 6 capas y 384 dimensiones) con el principio de \textbf{Redes Prototípicas} de Snell, Swersky y Zemel~\cite{snell2017prototypical}. Al codificar cada texto una sola vez sobre la hiperesfera unidad ($\mathbf{e} \in \mathbb{S}^{383}$, $\|\mathbf{e}\|_2 = 1$), la clasificación frente a $K=7$ centroides precomputados se reduce a un producto matricial de complejidad lineal $O(N)$ ($\sim 25\text{\,ms/doc}$ en CPU), evitando el sesgo de las descripciones abstractas mediante ejemplares canónicos reales (Tabla~\ref{tab:comparativa_gatekeeper} y Figura~\ref{fig:cross_vs_biencoder}).
+\end{itemize}
+
+\begin{table}[H]
+    \centering
+    \caption{Comparativa experimental $2 \times 2$ de arquitecturas de filtrado semántico (\textit{Cross-Encoder} NLI frente a \textit{Bi-Encoder} Prototípico).}
+    \label{tab:comparativa_gatekeeper}
+    \renewcommand{\arraystretch}{1.2}
+    \footnotesize
+    \begin{tabularx}{\textwidth}{@{}p{2.7cm}p{1.9cm}cp{2.7cm}X@{}}
+        \toprule
+        \textbf{Arquitectura} & \textbf{Régimen} & \textbf{Coste} & \textbf{Modelo} & \textbf{Hallazgo empírico y decisión} \\
+        \midrule
+        Cross-Encoder NLI~\cite{yin2019zeroshot} & Zero-Shot & $O(N{\cdot}K)$ & \texttt{distilbert-\allowbreak mnli}~\cite{sanh2019distilbert} & Colapso hacia \texttt{legal} por sesgo léxico y alta latencia en CPU. \textbf{Descartado.} \\
+        Bi-Encoder~\cite{reimers2019sbert} & Zero-Shot & $O(N)$ & \texttt{all-MiniLM-\allowbreak L6-v2}~\cite{wang2020minilm} & Rápido, pero las descripciones abstractas solapan \texttt{m\&a} con ruido de mercado. \textbf{Descartado.} \\
+        Bi-Encoder + Prototipos~\cite{snell2017prototypical} & Few-Shot (v1) & $O(N)$ & \texttt{all-MiniLM-\allowbreak L6-v2} & Elimina el colapso legal, pero mantiene 60,0\,\% de precisión por huérfanas y \textit{fallbacks}. \textbf{Iterado.} \\
+        \textbf{Bi-Encoder + Reglas (v2)} & \textbf{Few-Shot + Anclaje} & $\mathbf{O(N)}$ & \textbf{\texttt{all-MiniLM-\allowbreak L6-v2}} & \textbf{83,3\,\% de precisión directa (96,7\,\% núcleo limpio), 98,0\,\% anclaje y $\sim$25\,ms/doc. Adoptado.} \\
+        \bottomrule
+    \end{tabularx}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[node distance=0.8cm and 1.2cm]
+        % Rama superior: Cross-Encoder NLI
+        \node[tfmnode, text width=3.4cm, draw=red!55!black, fill=red!5] (ce_in) {\textbf{Cross-Encoder NLI~\cite{yin2019zeroshot}}\\\texttt{[CLS]} texto \texttt{[SEP]} $h_k$\\repetido $K=7$ veces};
+        \node[tfmnode, right=1.35cm of ce_in, text width=3.5cm, draw=red!55!black, fill=white] (ce_mod) {Atención cruzada\\\texttt{distilbert-mnli}\\Coste $O(N \cdot K)$};
+        \node[tfmnode, right=1.35cm of ce_mod, text width=3.3cm, draw=red!55!black, fill=red!5] (ce_out) {\textit{Softmax} NLI\\Sesgo léxico $\rightarrow$ colapso\\en clase \texttt{legal}};
+
+        % Rama inferior: Bi-Encoder Prototípico
+        \node[tfmnode, below=0.95cm of ce_in, text width=3.4cm, draw=CyanAccent, fill=LightTint] (bi_in) {\textbf{Bi-Encoder Few-Shot~\cite{reimers2019sbert,snell2017prototypical}}\\Titular (0,65) + Fragmento (0,35)\\codificado 1 sola vez};
+        \node[tfmaccent, right=1.35cm of bi_in, text width=3.5cm] (bi_mod) {\texttt{all-MiniLM-L6-v2}\\Proyección $\mathbf{v} \in \mathbb{S}^{383}$\\Coste lineal $O(N)$};
+        \node[tfmnode, right=1.35cm of bi_mod, text width=3.3cm, draw=NavyPrimary, fill=LightTint] (bi_out) {Similitud coseno $\mathbf{v}^\top \mathbf{c}_k$\\7 centroides prototípicos\\+ reglas sintácticas v2};
+
+        \draw[tfmarrow, draw=red!55!black] (ce_in) -- node[above, tfmlabel] {$K$ pasadas} (ce_mod);
+        \draw[tfmarrow, draw=red!55!black] (ce_mod) -- node[above, tfmlabel] {lento} (ce_out);
+        \draw[tfmarrow, draw=CyanAccent] (bi_in) -- node[above, tfmlabel] {1 pasada} (bi_mod);
+        \draw[tfmarrow, draw=CyanAccent] (bi_mod) -- node[above, tfmlabel] {25\,ms/doc} (bi_out);
+    \end{tikzpicture}%
+    }
+    \caption{Contraste arquitectónico entre clasificación \textit{Zero-Shot} mediante \textit{Cross-Encoder} NLI ($O(N \cdot K)$, descartada) y \textit{Bi-Encoder} Prototípico \textit{Few-Shot} ($O(N)$, adoptada en producción).}
+    \label{fig:cross_vs_biencoder}
+\end{figure}
+
+\subsection{Funcionamiento interno del Gatekeeper Prototípico}
+El clasificador implementado en \texttt{src/articulos/models/categorizador/} ejecuta tres etapas deterministas:
+
+\begin{enumerate}
+    \item \textbf{Construcción de centroides prototípicos~\cite{snell2017prototypical}:} Para cada una de las $K=7$ categorías canónicas (6 temáticas financieras más \texttt{ruido}) se codifican entre 4 y 7 titulares ejemplares reales $\mathcal{E}_k$ (\texttt{categories.py}) y se obtiene su centroide normalizado $\mathbf{c}_k = \frac{\sum_{i \in \mathcal{E}_k} \mathbf{e}_i}{\|\sum_{i \in \mathcal{E}_k} \mathbf{e}_i\|_2}$.
+    \item \textbf{Representación ponderada centrada en entidad:} Para resolver artículos largos multi-tópico sin truncar ciegamente a 256 \textit{tokens}, se extrae el fragmento (\texttt{process\_text}) que contiene al banco objetivo mediante expresiones regulares con fronteras de palabra (\texttt{\textbackslash b}) sobre sus alias oficiales y se combina con el titular:
+    \begin{equation}
+        \mathbf{v} = \frac{0{,}65\,\mathbf{e}_{\text{titular}} + 0{,}35\,\mathbf{e}_{\text{fragmento}}}{\|0{,}65\,\mathbf{e}_{\text{titular}} + 0{,}35\,\mathbf{e}_{\text{fragmento}}\|_2}
+        \label{eq:gatekeeper_blend}
+    \end{equation}
+    \item \textbf{Clasificación en $O(N)$ y filtros de saliencia (v2):} La afinidad semántica se calcula mediante producto escalar ($\cos(\mathbf{v}, \mathbf{c}_k) = \mathbf{v}^\top \mathbf{c}_k$) frente a umbrales adaptativos $\tau$, acoplada a reglas sintácticas que neutralizan el rol de analista sobre terceros (\texttt{es\_rol\_\allowbreak analista\_tercero}), la contaminación de competidores en el titular y las plantillas robotizadas 13F/ETF.
+\end{enumerate}
+
+\subsection{Auditoría iterativa (v1 vs. v2) y retención final en Capa Silver}
+Para validar empíricamente la pureza del filtro se realizaron dos auditorías estratificadas manuales ($N=60$: 30 noticias aprobadas y 30 descartadas, 5 por banco) acompañadas de un diagnóstico programático de falsos positivos. La versión inicial (v1, 37.359 útiles) presentó una precisión muestral del \textbf{60,0\,\%} al infiltrarse cinco vectores de error: noticias huérfanas sin cuerpo ni mención al banco (\texttt{FP\_1}), \textit{fallbacks} genéricos sin banco (\texttt{FP\_2}), titulares protagonizados por otro banco (\texttt{FP\_3}), el banco citado como casa de análisis de terceros (\texttt{FP\_4}) y plantillas 13F/ETF (\texttt{FP\_5}).
+
+Al corregir en origen el extractor secundario de contexto (\texttt{process\_text}) y exigir anclaje explícito de entidad en v2, los errores estructurales \texttt{FP\_1} y \texttt{FP\_2} se redujeron un \textbf{98,3\,\%} y el anclaje verificable del banco pasó del \textbf{80,05\,\% al 97,98\,\%}. Además, la auditoría demostró que aplicar reglas \textit{regex} rígidas en post-procesado sobre \texttt{FP\_3} y \texttt{FP\_4} generaba falsos negativos masivos (descartando entre un 80\,\% y un 100\,\% de noticias reales de resultados y \textit{upgrades}), confirmando la superioridad del anclaje semántico en origen. Sobre las 89.846 noticias de Bronze, el Gatekeeper v2 consolidado en Silver eliminó el \textbf{69,56\,\% de ruido} (62.496 artículos), conservando exactamente \textbf{27.350 noticias útiles} (Tabla~\ref{tab:retencion_gatekeeper} y Figura~\ref{fig:auditoria_gatekeeper}).
+
+\begin{table}[H]
+    \centering
+    \caption{Retención final por entidad bancaria tras la poda del Gatekeeper v2 (Capa Bronze $\rightarrow$ Capa Silver definitiva, 2010--2023).}
+    \label{tab:retencion_gatekeeper}
+    \small
+    \begin{tabular}{@{}lrrrr@{}}
+        \toprule
+        \textbf{Ticker} & \textbf{Bronze (crudo)} & \textbf{Silver útil} & \textbf{Descartadas (ruido)} & \textbf{Tasa de retención} \\
+        \midrule
+        \texttt{JPM} & 18.953 & 4.315 & 14.638 & 22,77\,\% \\
+        \texttt{BAC} & 11.509 & 2.861 & 8.648  & 24,86\,\% \\
+        \texttt{WFC} & 16.075 & 5.388 & 10.687 & 33,52\,\% \\
+        \texttt{C}   & 8.647  & 4.299 & 4.348  & 49,72\,\% \\
+        \texttt{GS}  & 18.321 & 5.133 & 13.188 & 28,02\,\% \\
+        \texttt{MS}  & 16.341 & 5.354 & 10.987 & 32,76\,\% \\
+        \midrule
+        \textbf{Total US Big 6} & \textbf{89.846} & \textbf{27.350} & \textbf{62.496} & \textbf{30,44\,\%} \\
+        \bottomrule
+    \end{tabular}
+\end{table}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/silver_gatekeeper_auditoria.pdf}
+    \caption{Evolución de la calidad del Gatekeeper entre las iteraciones v1 y v2 según auditoría manual ($N=60$) y anclaje de entidad (izquierda), junto con la distribución temática final de las 27.350 noticias útiles en Capa Silver (derecha).}
+    \label{fig:auditoria_gatekeeper}
+\end{figure}
+
+\section{Pipeline modular Silver y extracción de sentimiento}
+La transformación hacia Silver se desacopló en tres módulos: \texttt{etl\_categorizador.py}, \texttt{etl\_sentimientos.py} y el orquestador \texttt{etl\_silver.py}, con cachés duales locales/R2 indexados por \texttt{cat\_hash} e \texttt{input\_hash} (Figura~\ref{fig:flujo_silver_pit}).
+
+\subsection{Funcionamiento interno: FinBERT frente al LLM dirigido al ticker}
+El salto empírico observado en noticias obedece directamente a diferencias estructurales en cómo procesan el texto ambos paradigmas:
+
+\begin{itemize}
+    \item \textbf{FinBERT (\texttt{ProsusAI/finbert}~\cite{araci2019finbert}):} Es un codificador \textbf{BERT-base}~\cite{devlin2019bert} (12 capas, 110\,M de parámetros, ventana máxima de 512 \textit{tokens}) con atención bidireccional y una cabeza lineal más \textit{softmax} sobre el vector del \textit{token} \texttt{[CLS]} que estima $(P_{\text{pos}}, P_{\text{neg}}, P_{\text{neu}})$ y polaridad continua $S = P_{\text{pos}} - P_{\text{neg}}$. Al comprimir todo el fragmento en una única representación global sin condicionamiento a entidad (\textit{Aspect-Based Sentiment}), cuando una noticia menciona varios bancos simultáneamente o cita la opinión de un analista sobre un tercero, mezcla las señales y colapsa hacia la clase neutra o invierte el signo.
+    \item \textbf{LLM dirigido al \textit{ticker} (\texttt{AnthropicSentimentEngine} / \texttt{claude-\allowbreak haiku-5-5}):} Es un \textbf{Transformer \textit{Decoder-only}} con atención causal condicionado explícitamente a un \textit{System Prompt} institucional que fija el banco objetivo (\texttt{TARGET BANK}) y reglas de exclusión (mandatos M\&A rutinarios, previas de resultados, opiniones sobre terceros). Al procesar el titular y la ventana adaptativa (\texttt{RE\_ADAPTATIVA}) bajo estas restricciones, el mecanismo de autoatención resuelve la correferencia entidad--evento y emite un contrato JSON validado con Pydantic V2 (\texttt{sentiment\_label}, \texttt{sentiment\_score} $\in [-1, 1]$ como intensidad semántica acotada y \texttt{sentiment\_motivo}).
+\end{itemize}
+
+\subsection{Resultados comparativos y validación empírica}
+\begin{itemize}
+    \item \textbf{Motor agnóstico (\texttt{BaseSentimentEngine}):} Define contratos estrictos en Pydantic V2 y desacopla la lógica de inferencia por proveedor.
+    \item \textbf{Inferencia LLM en noticias (\texttt{AnthropicSentimentEngine}):} Ejecución con \texttt{claude-\allowbreak haiku-5-5} (Anthropic Batch API, $-50$\,\% de coste, \texttt{batch\_size=10}) sobre los \textbf{27.350 artículos relevantes} (24.900 \textit{hashes} únicos, $-9{,}0$\,\% por deduplicación, 0 nulos) por un coste total de \textbf{1,29\,USD}. Sobre el \textit{Ground Truth} manual (\texttt{143/150} artículos tras la poda del \textit{Gatekeeper}), alcanzó \textbf{88,8\,\% de exactitud} (\textit{F1-Macro} 0,884 y solo \textbf{1} inversión grave $+1 \leftrightarrow -1$), demostrando además aislamiento multi-entidad (etiqueta diferenciada en el 24,4\,\% de las 3.684 noticias compartidas por $\ge 2$ bancos) y validación económica externa frente a \texttt{yfinance} (spread diario contemporáneo de \textbf{+158,1\,bps}, Pearson $= 0{,}278$ sobre 10.734 pares banco $\times$ sesión).
+    \item \textbf{Comparativa FinBERT / ABSA y rama SEC:} Sobre exactamente los mismos 143 artículos de prensa, \texttt{ProsusAI/finbert}~\cite{araci2019finbert} obtuvo \textbf{60,1\,\% de exactitud} (13 inversiones graves) y DeBERTa-v3 ABSA~\cite{he2021debertav3} \textbf{64,3\,\%} (4 inversiones graves), validando empíricamente la necesidad de extracción condicionada a la entidad objetivo (Figura~\ref{fig:silver_sentimiento_validacion}). En paralelo, sobre la rama regulatoria SEC Form 8-K ($N=150$), la incorporación de anexos \texttt{EX-99.1} y la poda de cláusulas \textit{Safe Harbor} elevó la exactitud de FinBERT en \texttt{Item 2.02} del \textbf{14,0\,\% al 48,0\,\%} (75,33\,\% global).
+\end{itemize}
+
+\begin{figure}[H]
+    \centering
+    \includegraphics[width=\textwidth]{figures/silver_sentimiento_validacion.pdf}
+    \caption{Validación del motor de sentimiento Silver: exactitud e inversiones graves ($+1 \leftrightarrow -1$) sobre el \textit{Ground Truth} manual de 143 noticias (izquierda) y validación económica externa mediante retorno diario medio frente a \texttt{yfinance} a nivel de noticia individual ($N = 26.410$ cruces en días hábiles, derecha).}
+    \label{fig:silver_sentimiento_validacion}
+\end{figure}
+
+\begin{figure}[H]
+    \centering
+    \resizebox{\textwidth}{!}{%
+    \begin{tikzpicture}[node distance=1.0cm and 1.3cm]
+        \node[tfmdata, text width=2.3cm] (br) {R2 Bronze\\89.846 art.};
+        \node[tfmnode, right=of br, text width=3.1cm] (gk) {\textbf{Gatekeeper v2}\\\texttt{all-MiniLM-L6-v2}\\caché \texttt{cat\_hash}};
+        \node[tfmaccent, right=of gk, text width=3.4cm] (llm) {Claude Haiku 5.5\\Batch \texttt{b=10} (1,29\,USD)\\caché \texttt{input\_hash}};
+        \node[tfmdata, right=of llm, text width=2.5cm] (sl) {R2 Silver\\27.350 útiles};
+
+        \node[tfmnode, below=0.95cm of gk, text width=3.1cm, draw=MutedGray, fill=white] (ruido) {\color{MutedGray}Descartadas (ruido)\\62.496 (69,56\,\%)};
+        \node[tfmnode, below=0.95cm of sl.south, anchor=north east, xshift=1.4cm, text width=6.1cm] (pit) {\textbf{Alineación Point-in-Time (NY ET)}\\\texttt{premarket} $\rightarrow$ sesión día $t$\\\texttt{intraday} / \texttt{afterhours} / \texttt{date\_only} $\rightarrow$ día $t+1$};
+
+        \draw[tfmarrow] (br) -- (gk);
+        \draw[tfmarrow] (gk) -- node[above, tfmlabel] {27.350} (llm);
+        \draw[tfmarrow] (gk) -- node[right, tfmlabel] {poda} (ruido);
+        \draw[tfmarrow] (llm) -- node[above, tfmlabel] {24.900 únicos} (sl);
+        \draw[tfmarrow] (sl.south) -- node[right, tfmlabel] {NY ET} (sl.south |- pit.north);
+    \end{tikzpicture}%
+    }
+    \caption{Flujo de procesamiento modular de la Capa Silver de noticias (cachés duales, poda semántica, inferencia LLM y regla temporal \textit{Point-in-Time}).}
+    \label{fig:flujo_silver_pit}
+\end{figure}
+
+\section{Alineación temporal Point-in-Time (Zero Data Leakage)}
+Para erradicar el sesgo de mirada al futuro (\textit{Look-Ahead Bias}), la integración entre el flujo textual (noticias y hechos relevantes SEC) y las sesiones bursátiles de la NYSE se realiza en horario oficial de Wall Street (\texttt{America/New\_York}) respetando el corte operativo previo a la apertura (08:30--09:30 AM ET) mediante \texttt{pandas.merge\_asof(\allowbreak direction="backward")}:
+
+\begin{itemize}
+    \item \textbf{Registros con marca horaria exacta (\texttt{has\_exact\_time=True}):} Las publicaciones en \texttt{premarket} (antes de las 09:30 AM ET) quedan disponibles para la sesión del día $t$, mientras que las ocurridas en \texttt{intraday} (09:30--16:00 ET), \texttt{afterhours} ($\ge$ 16:00 ET) o días no hábiles (fines de semana y festivos NYSE) se asignan al siguiente día hábil de cotización ($t+1$).
+    \item \textbf{Registros sin marca horaria (\texttt{has\_exact\_time=False}, \texttt{date\_only}):} Dado que una noticia fechada únicamente a nivel de día calendario (\texttt{00:00:00}) pudo haberse publicado durante la sesión o tras el cierre del mercado, se aplica una \textbf{regla conservadora de desplazamiento al día hábil siguiente ($t+1$)}. Con ello se garantiza estrictamente que ninguna información exógena con incertidumbre horaria contamine la predicción del día $t$.
+\end{itemize}

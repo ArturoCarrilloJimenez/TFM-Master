@@ -156,6 +156,10 @@ tareas = [
         url="https://www.sec.gov/edgar/data/19617/000001961723000001/doc.htm",
         parser_type="static_css",  # "static_css" o "dynamic_playwright"
         selectors={"titulo": "h1", "cuerpo": "div.document"},
+        exclude_selectors=["ix:header", "script", "style"],  # Limpieza DOM opcional
+        follow_links=[  # Descubrimiento declarativo de anexos (ej. EX-99.1 en SEC 8-K)
+            {"selector": "table.tableFile a", "filter_regex": r"(?i)^EX-(?!101\b)", "max_links": 50}
+        ],
         priority=5,
         context={"ticker": "JPM", "filing_type": "8-K"},
     )
