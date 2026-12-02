@@ -13,7 +13,12 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from articulos.models.base_nlp import BaseProcesadorArticulo
-from articulos.models.sentiment.system_prompt import JSON_INSTR, PROMPTS
+from articulos.models.sentiment.system_prompt import (
+    JSON_INSTR,
+    PROMPTS,
+    USER_PROMPT_ADAPTERS,
+    format_user_prompt,
+)
 from config.settings import settings
 from shared.ids import generar_input_hash
 from shared.tickets import TICKETS
@@ -114,12 +119,16 @@ class BaseSentimentEngine(ABC):
         model: str | None = None,
         prompt_version: str | None = None,
         system_prompt: str | None = None,
+        domain: str = "news",
         max_tokens: int = 4096,
         timeout_s: int = 180,
         allowed_hosts: tuple[str, ...] = (),
     ) -> None:
+        if domain not in USER_PROMPT_ADAPTERS:
+            raise ValueError(f"Dominio no soportado: {domain!r}. Válidos: {sorted(USER_PROMPT_ADAPTERS)}")
         self.model = model or settings.claude_model_default or "claude-haiku-5-5"
         self.prompt_version = prompt_version or settings.anthropic_prompt_version or "v1_en"
+        self.domain = domain
         base_prompt = system_prompt if system_prompt is not None else PROMPTS[self.prompt_version]
         self.system_prompt = base_prompt + JSON_INSTR
         self.max_tokens = max_tokens
@@ -127,15 +136,8 @@ class BaseSentimentEngine(ABC):
         self.allowed_hosts: tuple[str, ...] = allowed_hosts
 
     def _build_user_prompt(self, lote: list[EntradaSentimiento]) -> str:
-        """Construye el prompt de usuario indexado para el lote de noticias."""
-        bloques: list[str] = []
-        for idx, item in enumerate(lote):
-            ticker_info = TICKETS.get(item.ticker, {})
-            banco = ticker_info.get("short_name") or ticker_info.get("name", item.ticker)
-            bloques.append(
-                f"[idx={idx}] BANCO: {banco} ({item.ticker}) | TITULAR: {item.title} | CONTEXTO: {item.contexto}"
-            )
-        return "Evaluate the following news items:\n\n" + "\n\n".join(bloques)
+        """Construye el prompt de usuario indexado delegando al adaptador del dominio."""
+        return format_user_prompt(self.domain, lote, TICKETS)
 
     def _validar_url(self, url: str) -> str:
         """Valida esquema HTTPS, host permitido y ausencia de path traversal en la URL."""
