@@ -74,3 +74,32 @@
   pasan a claude-sonnet-4-6 o grok-4.3. Costaría céntimos extra y reduciría errores en Item 2.02.                              
   6. Completar gemini-3.1-flash-lite y gemini-3.5-flash-lite cuando Google deje de dar 503. Podrían ser una opción casi        
   gratuita en el Free Tier. 
+
+
+---
+
+## Impacto de modificar el Ground Truth (`GT`) y uso de caché
+
+1. **Si solo se corrigen etiquetas (`gt_sentiment`) sobre los mismos 100 anexos:**
+   * **Coste en tokens y dinero: `$0` (`0` llamadas a API).** La caché (`scratch/llm_sec_exhibits_pilot_cache.csv`) indexa por `(exp_id, accession_number, exhibit_type)`, no por la etiqueta del Ground Truth.
+   * **Precaución con *Run All* en el notebook:**
+     * Los **12 experimentos completados** (`10` modelos en `sec_v1_en`, `2` en `sec_v2_rules`, y los `4` de ablación `N=60`) ya están en caché (`1.440` filas).
+     * Sin embargo, pulsar *Run All* volvería a intentar **`gemini-3.1-flash-lite` y `gemini-3.5-flash-lite`** (que fallaron por `HTTP 503` y no están en caché) y, si cambia `y_true`, movería la submuestra estratificada `idx_sub60` del Bloque 7 provocando algunas llamadas nuevas en `claude-haiku-5-5`.
+     * Por tanto, si se ajusta alguna etiqueta del GT, basta con **recalcular las métricas en local** sobre `scratch/llm_sec_exhibits_pilot_cache.csv` a coste `$0.00`.
+2. **Si se amplía la muestra (ej. de 100 a 250 anexos):** Aquí sí habría llamadas reales a API para los anexos nuevos no cacheados.
+3. **Impacto real en la decisión:** En la elección del modelo (`claude-haiku-5-5` + `sec_v2_rules` + `ctx_1200`) el impacto es nulo; el ajuste del GT es puramente documental para afinar la métrica final y la auditoría de errores.
+
+---
+
+## Cobertura y redundancia por tipo de anexo (`EX-99`, `EX-99.1`, `EX-99.01`, `EX-99.2+`)
+
+Se verificó sobre los `5,531` registros de `raw/sec/8k-exhibits-2010-2023.parquet` que **`EX-99`, `EX-99.1` y `EX-99.01` NO son redundantes entre sí** (`0` casos en los que coexistan dentro del mismo `accession_number`), sino convenciones distintas según banco y época:
+
+* **`EX-99` (`108` anexos):** Usado principalmente por **`JPM`** (`88` veces) y puntualmente por `WFC` (`17`), `BAC` (`2`) y `C` (`1`) cuando adjuntan un único anexo.
+* **`EX-99.01` (`46` anexos):** Usado exclusivamente por **Citigroup (`C`)** en *filings* antiguos.
+* **`EX-99.1` (`754` anexos):** Estándar mayoritario transversal a los 6 bancos (`JPM: 176`, `C: 141`, `WFC: 131`, `BAC: 121`, `GS: 94`, `MS: 91`).
+* **GT (`N = 100`):** Incluye `79` `EX-99.1`, `10` `EX-99`, `9` `EX-10.*` y `2` `EX-2.1`.
+
+### Dónde SÍ existe redundancia real
+1. **Dentro del mismo `accession_number` (`EX-99.1` + `EX-99.2` / `.3`):** `353` `EX-99.2` coexisten con un `EX-99.1` primario y corresponden a *Presentation Materials*, *Earnings Slides* o *Quarterly Supplements*. El embudo (`dedup_secondary_ex99`) ya los poda a coste `$0` (`496` anexos en total).
+2. **Entre *filings* distintos del mismo día (`79` casos):** Existen `79` pares `(ticker, filing_date)` con dos 8-K separados el mismo día (típicamente `Item 2.02` + `EX-99.1` con nota de prensa de resultados y `Item 7.01` + `EX-99` con las diapositivas del mismo trimestre). En producción se pueden conservar ambos (~`$0.08` total en Batch API para los `974` sustantivos) o priorizar `Item 2.02` por `(ticker, filing_date)` si se desea deduplicación adicional.
