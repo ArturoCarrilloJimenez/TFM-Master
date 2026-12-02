@@ -43,25 +43,34 @@ PR_BOILERPLATE_PATTERN: re.Pattern[str] = re.compile(
 )
 
 TOC_LINE_PATTERN: re.Pattern[str] = re.compile(
-    r"(?:TABLE\s+OF\s+CONTENTS|(?:Section|ARTICLE)\s+\d+(?:\.\d+)?[^.]{3,80}\s+\d{1,3}\s+(?:Section|ARTICLE)\s+\d+)",
+    r"TABLE\s+OF\s+CONTENTS|Section\s+\d+\.\d+[^.]{3,60}\s+\d{1,3}\s+Section\s+\d+",
     re.IGNORECASE,
 )
+
+
+def _resolver_item_padre(
+    acc: str,
+    filing_items: Any,
+    items_por_acc: dict[str, list[str]],
+) -> tuple[str, list[str]]:
+    """Selecciona el ítem 8-K sustantivo de mayor prioridad para un `accession_number`."""
+    candidatos = sorted(set(items_por_acc.get(acc, [])))
+    if not candidatos and filing_items:
+        candidatos = [x.strip() for x in str(filing_items).split(",") if x.strip()]
+
+    sustantivos = [it for it in candidatos if it != "Item 9.01"]
+    if sustantivos:
+        return min(sustantivos, key=lambda x: _ITEM_RANK_MAP.get(x, 999)), candidatos
+    if candidatos:
+        return candidatos[0], candidatos
+    return "Item 8.01", candidatos
 
 
 def vincular_items_8k(
     rows_ex: list[dict[str, Any]],
     rows_8k: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    """Vincula cada anexo 8-K con su banco emisor y su ítem sustantivo padre vía `accession_number`.
-
-    Args:
-        rows_ex: Registros de `raw/sec/8k-exhibits-2010-2023.parquet`.
-        rows_8k: Registros de `raw/sec/8k-2010-2023.parquet`.
-
-    Returns:
-        Copia de `rows_ex` enriquecida con `linked_item`, `linked_item_desc`,
-        `resolved_8k_items`, `exhibit_family` y `filing_date` normalizado (YYYY-MM-DD).
-    """
+    """Vincula cada anexo 8-K con su banco emisor y su ítem sustantivo padre vía `accession_number`."""
     items_por_acc: dict[str, list[str]] = {}
     desc_por_acc_item: dict[tuple[str, str], str] = {}
 
@@ -76,20 +85,8 @@ def vincular_items_8k(
     for row in rows_ex:
         rec = dict(row)
         acc = str(rec.get("accession_number") or "")
-        candidatos = sorted(set(items_por_acc.get(acc, [])))
-        if not candidatos and rec.get("filing_items"):
-            candidatos = [x.strip() for x in str(rec["filing_items"]).split(",") if x.strip()]
-
-        sustantivos = [it for it in candidatos if it != "Item 9.01"]
-        if sustantivos:
-            elegido = min(sustantivos, key=lambda x: _ITEM_RANK_MAP.get(x, 999))
-        elif candidatos:
-            elegido = candidatos[0]
-        else:
-            elegido = "Item 8.01"
-
-        ext_raw = str(rec.get("exhibit_type") or "").strip().upper()
-        m_fam = re.match(r"^(EX-\d+)", ext_raw)
+        elegido, candidatos = _resolver_item_padre(acc, rec.get("filing_items"), items_por_acc)
+        m_fam = re.match(r"^(EX-\d+)", str(rec.get("exhibit_type") or "").strip().upper())
 
         rec["filing_date"] = str(rec.get("filing_date") or "")[:10]
         rec["linked_item"] = elegido
@@ -101,105 +98,77 @@ def vincular_items_8k(
     return enriquecidos
 
 
+def _clasificar_etapa_anexo(row: dict[str, Any], acc_con_primario_99: set[str]) -> str:
+    """Asigna la etapa determinista ($0) o `llm_target` a un anexo individual."""
+    acc = str(row.get("accession_number") or "")
+    ext = str(row.get("exhibit_type") or "").strip().upper()
+    desc = str(row.get("exhibit_description") or "").strip().upper()
+    txt = str(row.get("content") or "")
+
+    if row.get("error") or len(txt.strip()) < 80:
+        return "discard_empty_or_error"
+    if REGEX_ANEXOS_DEUDA_LEGAL.match(ext):
+        return "deterministic_neutral_legal_debt"
+    if ext.startswith("EX-99") and ext not in PRIMARIOS_99 and acc in acc_con_primario_99:
+        return "dedup_secondary_ex99"
+    if ext in {"EX-99.2", "EX-99.3"} and ("SUPPLEMENT" in desc or " FINANCIAL SUPPLEMENT" in txt[:400].upper()):
+        return "deterministic_neutral_supplement"
+    return "llm_target"
+
+
 def aplicar_embudo_estructural_sec(rows_rel: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Clasifica anexos en reglas deterministas de coste $0 frente a candidatos reales para LLM.
-
-    Args:
-        rows_rel: Anexos ya vinculados con su ítem 8-K padre.
-
-    Returns:
-        Lista de registros con el campo `funnel_stage` asignado.
-    """
+    """Clasifica anexos en reglas deterministas de coste $0 frente a candidatos reales para LLM."""
     acc_con_primario_99 = {
         str(r.get("accession_number") or "")
         for r in rows_rel
         if str(r.get("exhibit_type") or "").strip().upper() in PRIMARIOS_99
     }
-
-    salida: list[dict[str, Any]] = []
-    for row in rows_rel:
-        rec = dict(row)
-        acc = str(rec.get("accession_number") or "")
-        ext = str(rec.get("exhibit_type") or "").strip().upper()
-        desc = str(rec.get("exhibit_description") or "").strip().upper()
-        txt = str(rec.get("content") or "")
-
-        if rec.get("error") or len(txt.strip()) < 80:
-            stage = "discard_empty_or_error"
-        elif REGEX_ANEXOS_DEUDA_LEGAL.match(ext):
-            stage = "deterministic_neutral_legal_debt"
-        elif ext.startswith("EX-99") and ext not in PRIMARIOS_99 and acc in acc_con_primario_99:
-            stage = "dedup_secondary_ex99"
-        elif ext in {"EX-99.2", "EX-99.3"} and (
-            "SUPPLEMENT" in desc or " FINANCIAL SUPPLEMENT" in txt[:400].upper()
-        ):
-            stage = "deterministic_neutral_supplement"
-        else:
-            stage = "llm_target"
-
-        rec["funnel_stage"] = stage
-        salida.append(rec)
-
-    return salida
+    return [{**row, "funnel_stage": _clasificar_etapa_anexo(row, acc_con_primario_99)} for row in rows_rel]
 
 
-def comprimir_anexo_sec(
-    content: str,
-    exhibit_type: str = "EX-99.1",
-    max_chars: int = 1200,
-    scan_window: int = 5000,
-) -> str:
-    """Comprime un anexo SEC 8-K extrayendo el núcleo ejecutivo sin tablas ni avisos legales.
-
-    Args:
-        content: Texto limpio completo del anexo en `8k-exhibits-2010-2023.parquet`.
-        exhibit_type: Código del anexo (ej. `EX-99.1`, `EX-10.1`, `EX-2.1`).
-        max_chars: Presupuesto máximo de caracteres enviado al LLM (~280 tokens para 1200 chars).
-        scan_window: Ventana inicial máxima en caracteres escaneada en RAM.
-
-    Returns:
-        Extracto limpio y cronológico acotado a `max_chars`.
-    """
-    if not content:
-        return ""
-
+def _extraer_ventana_anexo(content: str, exhibit_type: str, scan_window: int) -> str:
+    """Acota en O(1) el tramo inicial relevante del anexo, saltando índices TOC en contratos."""
     ext_upper = str(exhibit_type or "").upper()
+    ventana = content[:scan_window]
     if ext_upper.startswith(("EX-2", "EX-10")):
         pos_whereas = content[:10_000].upper().find("WHEREAS")
         if pos_whereas > 450:
             cabecera = re.split(r"TABLE\s+OF\s+CONTENTS", content[:500], maxsplit=1, flags=re.IGNORECASE)[0].strip()
-            ventana = (cabecera[:350] + ". " if cabecera else "") + content[pos_whereas : pos_whereas + scan_window]
-        else:
-            ventana = content[:scan_window]
-    else:
-        ventana = content[:scan_window]
+            prefijo = cabecera[:350] + ". " if cabecera else ""
+            ventana = prefijo + content[pos_whereas : pos_whereas + scan_window]
 
     m_sh = SAFE_HARBOR_PATTERN.search(ventana)
     if m_sh and m_sh.start() > 250:
-        ventana = ventana[: m_sh.start()]
+        return ventana[: m_sh.start()]
+    return ventana
 
-    frases_brutas = SENTENCE_SPLIT_REGEX.split(ventana)
+
+def _es_frase_ruido_o_tabla(frase: str) -> bool:
+    """Descarta boilerplate legal, índices TOC y tablas financieras aplanadas (>40% dígitos)."""
+    if len(frase) < 25:
+        return True
+    if SAFE_HARBOR_PATTERN.search(frase) or PR_BOILERPLATE_PATTERN.search(frase) or TOC_LINE_PATTERN.search(frase):
+        return True
+    letras = sum(c.isalpha() for c in frase)
+    digitos = sum(c.isdigit() for c in frase)
+    return (letras + digitos) > 0 and (digitos / (letras + digitos)) > 0.40
+
+
+def _limpiar_frases_anexo(ventana: str) -> list[str]:
+    """Segmenta la ventana en frases limpias acotadas para evitar bloques sin puntuación."""
     frases_limpias: list[str] = []
-
-    for f in frases_brutas:
-        s = re.sub(r"\s+", " ", f).strip()
-        if len(s) < 25:
+    for raw in SENTENCE_SPLIT_REGEX.split(ventana):
+        s = re.sub(r"\s+", " ", raw).strip()
+        if _es_frase_ruido_o_tabla(s):
             continue
-        if SAFE_HARBOR_PATTERN.search(s) or PR_BOILERPLATE_PATTERN.search(s) or TOC_LINE_PATTERN.search(s):
-            continue
-
-        letras = sum(c.isalpha() for c in s)
-        digitos = sum(c.isdigit() for c in s)
-        if (letras + digitos) > 0 and (digitos / (letras + digitos)) > 0.40:
-            continue
-
         if len(s) > 550:
             s = s[:550].rsplit(" ", 1)[0] + "..."
         frases_limpias.append(s)
+    return frases_limpias
 
-    if not frases_limpias:
-        return re.sub(r"\s+", " ", content[:max_chars]).strip()
 
+def _seleccionar_frases_presupuesto(frases_limpias: list[str], max_chars: int) -> str:
+    """Prioriza apertura + frases con métricas sustantivas respetando orden cronológico."""
     seleccion_idx: set[int] = set()
     presupuesto = 0
 
@@ -210,8 +179,6 @@ def comprimir_anexo_sec(
             presupuesto += largo
 
     for idx in range(2, len(frases_limpias)):
-        if idx in seleccion_idx:
-            continue
         frase = frases_limpias[idx]
         if SUBSTANTIVE_METRICS_PATTERN.search(frase) and presupuesto + len(frase) + 1 <= max_chars:
             seleccion_idx.add(idx)
@@ -227,8 +194,23 @@ def comprimir_anexo_sec(
         elif presupuesto >= int(max_chars * 0.85):
             break
 
-    resultado = " ".join(frases_limpias[i] for i in sorted(seleccion_idx))
-    return resultado[:max_chars].strip()
+    return " ".join(frases_limpias[i] for i in sorted(seleccion_idx))[:max_chars].strip()
+
+
+def comprimir_anexo_sec(
+    content: str,
+    exhibit_type: str = "EX-99.1",
+    max_chars: int = 1200,
+    scan_window: int = 5000,
+) -> str:
+    """Comprime un anexo SEC 8-K extrayendo el núcleo ejecutivo sin tablas ni avisos legales."""
+    if not content:
+        return ""
+    ventana = _extraer_ventana_anexo(content, exhibit_type, scan_window)
+    frases_limpias = _limpiar_frases_anexo(ventana)
+    if not frases_limpias:
+        return re.sub(r"\s+", " ", content[:max_chars]).strip()
+    return _seleccionar_frases_presupuesto(frases_limpias, max_chars)
 
 
 def preparar_entradas_sec(
@@ -237,17 +219,7 @@ def preparar_entradas_sec(
     prompt_version: str = "sec_v2_rules",
     max_chars_ctx: int = 1200,
 ) -> tuple[list[str], dict[str, EntradaSentimiento]]:
-    """Comprime anexos sustantivos `llm_target` y genera hashes inmutables para el motor común.
-
-    Args:
-        rows_llm: Anexos filtrados con `funnel_stage == 'llm_target'`.
-        model: Identificador del modelo LLM.
-        prompt_version: Clave de prompt SEC (`sec_v2_rules`).
-        max_chars_ctx: Límite máximo de caracteres por anexo comprimido.
-
-    Returns:
-        Tupla (lista de `input_hash` alineada 1:1 con `rows_llm`, diccionario deduplicado).
-    """
+    """Comprime anexos sustantivos `llm_target` y genera hashes inmutables para el motor común."""
     resolved_model = model or settings.claude_model_default or "claude-haiku-5-5"
     row_hashes: list[str] = []
     unicas: dict[str, EntradaSentimiento] = {}

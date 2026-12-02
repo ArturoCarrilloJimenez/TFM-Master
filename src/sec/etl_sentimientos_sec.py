@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from dataclasses import dataclass
 import json
 import re
 from pathlib import Path
@@ -41,6 +42,21 @@ DEFAULT_SEC_OUTPUT_LOCAL: Path = Path("data/sec_exhibits_sentiment.parquet")
 # Tarifas oficiales Claude Haiku 5.5 con descuento Batch API -50% (USD por 1M tokens)
 BATCH_IN_USD_1M: float = 0.05
 BATCH_OUT_USD_1M: float = 0.25
+
+
+@dataclass(frozen=True)
+class SecETLPaths:
+    """Rutas locales y en Cloudflare R2 para el ETL de sentimiento SEC 8-K."""
+
+    exhibits_local: Path = DEFAULT_EXHIBITS_LOCAL
+    exhibits_s3_key: str = DEFAULT_EXHIBITS_S3_KEY
+    items_8k_local: Path = DEFAULT_8K_ITEMS_LOCAL
+    items_8k_s3_key: str = DEFAULT_8K_ITEMS_S3_KEY
+    cache_local: Path = DEFAULT_SEC_CACHE_LOCAL
+    cache_s3_key: str = DEFAULT_SEC_CACHE_S3_KEY
+    output_local: Path = DEFAULT_SEC_OUTPUT_LOCAL
+    output_s3_key: str = DEFAULT_SEC_OUTPUT_S3_KEY
+    batch_state_path: Path = DEFAULT_SEC_BATCH_STATE
 
 
 def estimar_coste_batch_sec_usd(n_items: int, avg_in_tok: float = 662.0, avg_out_tok: float = 178.0) -> float:
@@ -99,6 +115,87 @@ def _registro_salida_sec(
     return out
 
 
+def _enviar_batch_sec(
+    llm: AnthropicSentimentEngine,
+    requests_list: list[dict[str, Any]],
+    chunk_map: dict[str, list[str]],
+    batch_state_path: Path,
+) -> str:
+    """Envía el Message Batch a Anthropic y persiste su estado local."""
+    resp_batch = llm.enviar_batch(requests_list)
+    active_batch_id = str(resp_batch["id"])
+    batch_state_path.parent.mkdir(parents=True, exist_ok=True)
+    batch_state_path.write_text(
+        json.dumps(
+            {
+                "batch_id": active_batch_id,
+                "model": llm.model,
+                "prompt_version": llm.prompt_version,
+                "domain": llm.domain,
+                "total_requests": len(requests_list),
+                "chunk_map": chunk_map,
+            },
+            indent=2,
+        ),
+        encoding="utf-8",
+    )
+    logger.info(f"Batch SEC enviado a Anthropic -> batch_id=[{active_batch_id}] ({len(requests_list)} chunks).")
+    return active_batch_id
+
+
+async def _recolectar_batch_sec(
+    llm: AnthropicSentimentEngine,
+    batch_state_path: Path,
+    batch_id: str | None,
+    poll_interval_s: int,
+) -> dict[str, dict[str, Any]]:
+    """Espera a que finalice el Batch en Anthropic y descarga los resultados."""
+    if not batch_state_path.exists():
+        raise FileNotFoundError(f"No existe estado Batch SEC en {batch_state_path}.")
+    state_data = json.loads(batch_state_path.read_text(encoding="utf-8"))
+    raw_id = batch_id or state_data["batch_id"]
+    active_batch_id = re.sub(r"[^A-Za-z0-9_-]", "", str(raw_id))
+    chunk_map_saved = state_data["chunk_map"]
+
+    while True:
+        info = llm.consultar_batch(active_batch_id)
+        status = info.get("processing_status")
+        logger.info(f"Estado Batch SEC [{active_batch_id}]: {status}")
+        if status == "ended":
+            results_url = info.get("results_url")
+            if not results_url:
+                raise RuntimeError(f"Batch {active_batch_id} finalizado sin results_url.")
+            nuevos, chunks_ok, chunks_err = llm.descargar_resultados_batch(results_url, chunk_map_saved)
+            logger.info(f"Batch SEC completado -> chunks OK={chunks_ok}, err={chunks_err}, nuevos={len(nuevos)}.")
+            return nuevos
+        await asyncio.sleep(poll_interval_s)
+
+
+def _consolidar_registros_sec(
+    llm_rows: list[dict[str, Any]],
+    row_hashes: list[str],
+    det_neutral_rows: list[dict[str, Any]],
+    cache_actual: dict[str, dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Combina predicciones LLM + neutros deterministas y normaliza timestamps a America/New_York."""
+    registros_finales = [
+        _registro_salida_sec(row, sent=cache_actual.get(h), input_hash=h)
+        for row, h in zip(llm_rows, row_hashes)
+    ] + [_registro_salida_sec(row, sent=None, input_hash="") for row in det_neutral_rows]
+
+    if not registros_finales:
+        return []
+
+    df_norm = pd.DataFrame(registros_finales)
+    # Fallback a filing_date (ISO medianoche UTC) si faltara acceptance_date_time en pandas 3
+    df_norm["_ts_src"] = df_norm["acceptance_date_time"].where(
+        df_norm["acceptance_date_time"].astype(str).str.strip() != "",
+        df_norm["filing_date"].astype(str).str.slice(0, 10) + "T00:00:00.000Z",
+    )
+    df_norm = normalizar_fechas_ny(df_norm, source_col="_ts_src", preserve_utc_str_col=None).drop(columns=["_ts_src"])
+    return df_norm.to_dict(orient="records")
+
+
 async def ejecutar_sentimiento_sec(
     engine: AnthropicSentimentEngine | None = None,
     cache_map: dict[str, dict[str, Any]] | None = None,
@@ -109,22 +206,12 @@ async def ejecutar_sentimiento_sec(
     wait: bool = True,
     poll_interval_s: int = 30,
     batch_id: str | None = None,
-    exhibits_local: Path = DEFAULT_EXHIBITS_LOCAL,
-    exhibits_s3_key: str = DEFAULT_EXHIBITS_S3_KEY,
-    items_8k_local: Path = DEFAULT_8K_ITEMS_LOCAL,
-    items_8k_s3_key: str = DEFAULT_8K_ITEMS_S3_KEY,
-    cache_local: Path = DEFAULT_SEC_CACHE_LOCAL,
-    cache_s3_key: str = DEFAULT_SEC_CACHE_S3_KEY,
-    output_local: Path = DEFAULT_SEC_OUTPUT_LOCAL,
-    output_s3_key: str = DEFAULT_SEC_OUTPUT_S3_KEY,
-    batch_state_path: Path = DEFAULT_SEC_BATCH_STATE,
+    paths: SecETLPaths | None = None,
 ) -> dict[str, Any]:
-    """Ejecuta el pipeline independiente de sentimiento SEC Form 8-K (embudo $0 + Batch/Realtime).
-
-    No modifica ni relanza ningún dato del pipeline de artículos.
-    """
-    rows_ex = await cargar_parquet_local_o_r2(exhibits_local, exhibits_s3_key, nombre="8k-exhibits")
-    rows_8k = await cargar_parquet_local_o_r2(items_8k_local, items_8k_s3_key, nombre="8k-items")
+    """Ejecuta el pipeline independiente de sentimiento SEC Form 8-K (embudo $0 + Batch/Realtime)."""
+    p = paths or SecETLPaths()
+    rows_ex = await cargar_parquet_local_o_r2(p.exhibits_local, p.exhibits_s3_key, nombre="8k-exhibits")
+    rows_8k = await cargar_parquet_local_o_r2(p.items_8k_local, p.items_8k_s3_key, nombre="8k-items")
     if not rows_ex or not rows_8k:
         raise RuntimeError("No se pudieron cargar los parquets SEC desde disco local ni desde R2.")
 
@@ -133,14 +220,9 @@ async def ejecutar_sentimiento_sec(
     det_neutral_rows = [r for r in rel_rows if r["funnel_stage"] == "deterministic_neutral_legal_debt"]
 
     llm = engine or AnthropicSentimentEngine(prompt_version="sec_v2_rules", domain="sec")
-    cache_actual = dict(cache_map) if cache_map is not None else await cargar_parquet_cache("input_hash", cache_local, cache_s3_key)
+    cache_actual = dict(cache_map) if cache_map is not None else await cargar_parquet_cache("input_hash", p.cache_local, p.cache_s3_key)
 
-    row_hashes, unicas = preparar_entradas_sec(
-        llm_rows,
-        model=llm.model,
-        prompt_version=llm.prompt_version,
-        max_chars_ctx=1200,
-    )
+    row_hashes, unicas = preparar_entradas_sec(llm_rows, model=llm.model, prompt_version=llm.prompt_version, max_chars_ctx=1200)
     pendientes = [e for h, e in unicas.items() if h not in cache_actual]
     requests_list, chunk_map = llm.construir_batch_requests(pendientes, batch_size=batch_size)
     est_usd = estimar_coste_batch_sec_usd(len(pendientes))
@@ -164,32 +246,13 @@ async def ejecutar_sentimiento_sec(
             "cache_map": cache_actual,
         }
 
-    if realtime:
-        if pendientes:
-            nuevos = await asyncio.to_thread(llm.clasificar_realtime, pendientes, batch_size)
-            cache_actual.update(nuevos)
-            await guardar_parquet_cache(cache_actual, cache_local, cache_s3_key, "sentimiento_sec")
-    else:
+    if realtime and pendientes:
+        cache_actual.update(await asyncio.to_thread(llm.clasificar_realtime, pendientes, batch_size))
+        await guardar_parquet_cache(cache_actual, p.cache_local, p.cache_s3_key, "sentimiento_sec")
+    elif not realtime and pendientes:
         active_batch_id = batch_id
-        if step in {"all", "submit"} and pendientes:
-            resp_batch = llm.enviar_batch(requests_list)
-            active_batch_id = str(resp_batch["id"])
-            batch_state_path.parent.mkdir(parents=True, exist_ok=True)
-            batch_state_path.write_text(
-                json.dumps(
-                    {
-                        "batch_id": active_batch_id,
-                        "model": llm.model,
-                        "prompt_version": llm.prompt_version,
-                        "domain": llm.domain,
-                        "total_requests": len(requests_list),
-                        "chunk_map": chunk_map,
-                    },
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
-            logger.info(f"Batch SEC enviado a Anthropic -> batch_id=[{active_batch_id}] ({len(requests_list)} chunks).")
+        if step in {"all", "submit"}:
+            active_batch_id = _enviar_batch_sec(llm, requests_list, chunk_map, p.batch_state_path)
             if step == "submit" or not wait:
                 return {
                     "status": "submitted",
@@ -197,61 +260,24 @@ async def ejecutar_sentimiento_sec(
                     "lotes_batch": len(requests_list),
                     "pendientes": len(pendientes),
                 }
+        if step in {"all", "collect"}:
+            nuevos = await _recolectar_batch_sec(llm, p.batch_state_path, active_batch_id, poll_interval_s)
+            cache_actual.update(nuevos)
+            await guardar_parquet_cache(cache_actual, p.cache_local, p.cache_s3_key, "sentimiento_sec")
 
-        if step in {"all", "collect"} and pendientes:
-            if not batch_state_path.exists():
-                raise FileNotFoundError(f"No existe estado Batch SEC en {batch_state_path}.")
-            state_data = json.loads(batch_state_path.read_text(encoding="utf-8"))
-            raw_id = active_batch_id or state_data["batch_id"]
-            active_batch_id = re.sub(r"[^A-Za-z0-9_-]", "", str(raw_id))
-            chunk_map_saved = state_data["chunk_map"]
-
-            while True:
-                info = llm.consultar_batch(active_batch_id)
-                status = info.get("processing_status")
-                logger.info(f"Estado Batch SEC [{active_batch_id}]: {status}")
-                if status == "ended":
-                    results_url = info.get("results_url")
-                    if not results_url:
-                        raise RuntimeError(f"Batch {active_batch_id} finalizado sin results_url.")
-                    nuevos, chunks_ok, chunks_err = llm.descargar_resultados_batch(results_url, chunk_map_saved)
-                    cache_actual.update(nuevos)
-                    await guardar_parquet_cache(cache_actual, cache_local, cache_s3_key, "sentimiento_sec")
-                    logger.info(f"Batch SEC completado -> chunks OK={chunks_ok}, err={chunks_err}, nuevos={len(nuevos)}.")
-                    break
-                await asyncio.sleep(poll_interval_s)
-
-    # Consolidar dataset final SEC (llm_target resueltos + deterministic_neutral_legal_debt)
-    registros_finales: list[dict[str, Any]] = []
-    for row, h in zip(llm_rows, row_hashes):
-        registros_finales.append(_registro_salida_sec(row, sent=cache_actual.get(h), input_hash=h))
-    for row in det_neutral_rows:
-        registros_finales.append(_registro_salida_sec(row, sent=None, input_hash=""))
-
-    if registros_finales:
-        df_norm = pd.DataFrame(registros_finales)
-        # Fallback a filing_date (como ISO medianoche UTC) si faltara acceptance_date_time en pandas 3
-        df_norm["_ts_src"] = df_norm["acceptance_date_time"].where(
-            df_norm["acceptance_date_time"].astype(str).str.strip() != "",
-            df_norm["filing_date"].astype(str).str.slice(0, 10) + "T00:00:00.000Z",
-        )
-        df_norm = normalizar_fechas_ny(df_norm, source_col="_ts_src", preserve_utc_str_col=None).drop(
-            columns=["_ts_src"]
-        )
-        registros_finales = df_norm.to_dict(orient="records")
-
-    await guardar_parquet_local_y_r2(registros_finales, output_local, output_s3_key, nombre="sec_exhibits_sentiment")
+    registros_finales = _consolidar_registros_sec(llm_rows, row_hashes, det_neutral_rows, cache_actual)
+    await guardar_parquet_local_y_r2(registros_finales, p.output_local, p.output_s3_key, nombre="sec_exhibits_sentiment")
     return {
         "status": "completed",
         "total_output_rows": len(registros_finales),
         "llm_scored": sum(1 for h in row_hashes if h in cache_actual),
         "deterministic_neutral": len(det_neutral_rows),
-        "output_local": str(output_local),
-        "output_s3_key": output_s3_key,
+        "output_local": str(p.output_local),
+        "output_s3_key": p.output_s3_key,
     }
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     """Punto de entrada CLI para ejecutar el ETL independiente de sentimiento SEC Form 8-K."""
     parser = argparse.ArgumentParser(description="ETL de sentimiento LLM para anexos SEC Form 8-K.")
     parser.add_argument("--dry-run", action="store_true", help="Simula conteos y coste estimado sin llamar APIs ni escribir R2.")
@@ -261,7 +287,7 @@ def main() -> None:
     parser.add_argument("--poll-interval", type=int, default=30)
     parser.add_argument("--no-wait", action="store_true")
     parser.add_argument("--batch-id", type=str, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     res = asyncio.run(
         ejecutar_sentimiento_sec(
