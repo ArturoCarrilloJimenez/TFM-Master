@@ -8,7 +8,13 @@ import pytest
 
 from articulos.models.sentiment import AnthropicSentimentEngine, EntradaSentimiento
 from articulos.models.sentiment.system_prompt import format_user_prompt
-from sec.etl_sentimientos_sec import SecETLPaths, _normalizar_probabilidades, ejecutar_sentimiento_sec, main
+from sec.etl_sentimientos_sec import (
+    SecETLPaths,
+    _normalizar_probabilidades,
+    ejecutar_sentimiento_sec,
+    main,
+    publicar_silver_10k_10q,
+)
 from sec.procesador_exhibits import (
     aplicar_embudo_estructural_sec,
     comprimir_anexo_sec,
@@ -281,10 +287,13 @@ async def test_etl_sec_batch_submit_collect_y_cli(tmp_path: Path):
 
 
 def test_etl_sec_cli_main():
-    """Cubre la entrada CLI síncrona main() con --dry-run."""
+    """Cubre la entrada CLI síncrona main() con --dry-run y --only-10kq."""
     with patch("sec.etl_sentimientos_sec.ejecutar_sentimiento_sec", new=AsyncMock(return_value={"status": "prepared"})) as m_etl:
         main(["--dry-run"])
         m_etl.assert_awaited_once()
+    with patch("sec.etl_sentimientos_sec.publicar_silver_10k_10q", new=AsyncMock(return_value={"status": "completed"})) as m_10k:
+        main(["--only-10kq"])
+        m_10k.assert_awaited_once()
 
 
 def test_extraer_filings_sin_anexo_y_higiene():
@@ -365,3 +374,75 @@ def test_extraer_filings_sin_anexo_y_higiene():
         [],
     )
     assert vinc[0]["linked_item"] == "Item 9.01"
+
+
+@pytest.mark.asyncio
+async def test_publicar_silver_10k_10q_y_cli(tmp_path: Path):
+    """Valida deduplicación, 11 columnas Silver y normalización NY para 10-K/10-Q."""
+    rows_raw = [
+        {
+            "accession_number": "0000019617-23-000524",
+            "ticker": "JPM",
+            "company_name": "JPMorgan Chase & Co.",
+            "cik": 19617,
+            "form": "10-Q",
+            "filing_date": "2023-11-01",
+            "report_date": "2023-09-30",
+            "acceptance_date_time": "2023-11-01T20:29:55.000Z",
+            "items": "",
+            "document_url": "https://sec.gov/doc1",
+        },
+        {
+            "accession_number": "0000019617-23-000524",
+            "ticker": "JPM",
+            "company_name": "JPMorgan Chase & Co.",
+            "form": "10-Q",
+            "filing_date": "2023-11-01",
+            "report_date": "2023-09-30",
+            "acceptance_date_time": "2023-11-01T20:29:55.000Z",
+        },
+        {
+            "accession_number": "0000019617-23-000100",
+            "ticker": "JPM",
+            "company_name": "JPMorgan Chase & Co.",
+            "form": "10-K",
+            "filing_date": "2023-02-21",
+            "report_date": "2022-12-31",
+            "acceptance_date_time": "2023-02-21T13:00:00.000Z",
+        },
+    ]
+
+    saved: list[list[dict]] = []
+
+    async def fake_save(rows, local_path, s3_key, nombre="dataset"):
+        saved.append(rows)
+        return b""
+
+    paths = SecETLPaths(output_10k_10q_local=tmp_path / "sec_10k_10q_silver.parquet")
+    with (
+        patch("sec.etl_sentimientos_sec.cargar_parquet_local_o_r2", new=AsyncMock(return_value=rows_raw)),
+        patch("sec.etl_sentimientos_sec.guardar_parquet_local_y_r2", new=AsyncMock(side_effect=fake_save)),
+    ):
+        res = await publicar_silver_10k_10q(paths=paths)
+        assert res["status"] == "completed"
+        assert res["total_10k_10q_rows"] == 2
+
+    out_rows = saved[0]
+    expected_cols = {
+        "accession_number",
+        "ticker",
+        "company_name",
+        "form",
+        "filing_date",
+        "report_date",
+        "acceptance_date_time",
+        "datetime",
+        "date",
+        "has_exact_time",
+        "market_session",
+    }
+    assert set(out_rows[0].keys()) == expected_cols
+    by_form = {r["form"]: r for r in out_rows}
+    assert by_form["10-Q"]["market_session"] == "afterhours"
+    assert by_form["10-Q"]["has_exact_time"] is True
+    assert by_form["10-K"]["market_session"] == "premarket"
