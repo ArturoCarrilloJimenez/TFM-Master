@@ -40,6 +40,11 @@ DEFAULT_SEC_BATCH_STATE: Path = Path("data/sec_anthropic_batch_state.json")
 DEFAULT_SEC_OUTPUT_S3_KEY: str = "processed/sec/8k-exhibits-sentiment-2010-2023.parquet"
 DEFAULT_SEC_OUTPUT_LOCAL: Path = Path("data/sec_exhibits_sentiment.parquet")
 
+DEFAULT_10K_10Q_S3_KEY: str = "raw/sec/10k-10q-2010-2023.parquet"
+DEFAULT_10K_10Q_LOCAL: Path = Path("data/raw/sec/10k-10q-2010-2023.parquet")
+DEFAULT_SEC_10K_10Q_OUTPUT_S3_KEY: str = "processed/sec/10k-10q-2010-2023.parquet"
+DEFAULT_SEC_10K_10Q_OUTPUT_LOCAL: Path = Path("data/sec_10k_10q_silver.parquet")
+
 # Tarifas oficiales Claude Haiku 5.5 con descuento Batch API -50% (USD por 1M tokens)
 BATCH_IN_USD_1M: float = 0.05
 BATCH_OUT_USD_1M: float = 0.25
@@ -58,6 +63,10 @@ class SecETLPaths:
     output_local: Path = DEFAULT_SEC_OUTPUT_LOCAL
     output_s3_key: str = DEFAULT_SEC_OUTPUT_S3_KEY
     batch_state_path: Path = DEFAULT_SEC_BATCH_STATE
+    raw_10k_10q_local: Path = DEFAULT_10K_10Q_LOCAL
+    raw_10k_10q_s3_key: str = DEFAULT_10K_10Q_S3_KEY
+    output_10k_10q_local: Path = DEFAULT_SEC_10K_10Q_OUTPUT_LOCAL
+    output_10k_10q_s3_key: str = DEFAULT_SEC_10K_10Q_OUTPUT_S3_KEY
 
 
 def estimar_coste_batch_sec_usd(n_items: int, avg_in_tok: float = 662.0, avg_out_tok: float = 178.0) -> float:
@@ -185,6 +194,19 @@ async def _recolectar_batch_sec(
         await asyncio.sleep(poll_interval_s)
 
 
+def _normalizar_timestamps_sec(registros: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normaliza `acceptance_date_time` (con fallback a `filing_date`) a America/New_York."""
+    if not registros:
+        return []
+    df_norm = pd.DataFrame(registros)
+    df_norm["_ts_src"] = df_norm["acceptance_date_time"].where(
+        df_norm["acceptance_date_time"].astype(str).str.strip() != "",
+        df_norm["filing_date"].astype(str).str.slice(0, 10) + "T00:00:00.000Z",
+    )
+    df_norm = normalizar_fechas_ny(df_norm, source_col="_ts_src", preserve_utc_str_col=None).drop(columns=["_ts_src"])
+    return df_norm.to_dict(orient="records")
+
+
 def _consolidar_registros_sec(
     llm_rows: list[dict[str, Any]],
     row_hashes: list[str],
@@ -196,18 +218,52 @@ def _consolidar_registros_sec(
         _registro_salida_sec(row, sent=cache_actual.get(h), input_hash=h)
         for row, h in zip(llm_rows, row_hashes)
     ] + [_registro_salida_sec(row, sent=None, input_hash="") for row in det_neutral_rows]
+    return _normalizar_timestamps_sec(registros_finales)
 
-    if not registros_finales:
-        return []
 
-    df_norm = pd.DataFrame(registros_finales)
-    # Fallback a filing_date (ISO medianoche UTC) si faltara acceptance_date_time en pandas 3
-    df_norm["_ts_src"] = df_norm["acceptance_date_time"].where(
-        df_norm["acceptance_date_time"].astype(str).str.strip() != "",
-        df_norm["filing_date"].astype(str).str.slice(0, 10) + "T00:00:00.000Z",
+def _normalizar_10k_10q_silver(rows_10k: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplica por `accession_number`, selecciona columnas Silver y normaliza timestamps NY."""
+    vistos: set[str] = set()
+    limpios: list[dict[str, Any]] = []
+    for row in rows_10k:
+        acc = str(row.get("accession_number") or "").strip()
+        if not acc or acc in vistos:
+            continue
+        vistos.add(acc)
+        limpios.append(
+            {
+                "accession_number": acc,
+                "ticker": str(row.get("ticker") or ""),
+                "company_name": str(row.get("company_name") or ""),
+                "form": str(row.get("form") or ""),
+                "filing_date": str(row.get("filing_date") or "")[:10],
+                "report_date": str(row.get("report_date") or "")[:10],
+                "acceptance_date_time": str(row.get("acceptance_date_time") or ""),
+            }
+        )
+    return _normalizar_timestamps_sec(limpios)
+
+
+async def publicar_silver_10k_10q(paths: SecETLPaths | None = None) -> dict[str, Any]:
+    """Promociona `raw/sec/10k-10q-2010-2023.parquet` a Silver con normalización horaria NY (coste $0)."""
+    p = paths or SecETLPaths()
+    rows_raw = await cargar_parquet_local_o_r2(p.raw_10k_10q_local, p.raw_10k_10q_s3_key, nombre="10k-10q")
+    if not rows_raw:
+        raise RuntimeError("No se pudo cargar el parquet Bronze 10k-10q desde disco local ni desde R2.")
+
+    silver_rows = _normalizar_10k_10q_silver(rows_raw)
+    await guardar_parquet_local_y_r2(
+        silver_rows, p.output_10k_10q_local, p.output_10k_10q_s3_key, nombre="sec_10k_10q_silver"
     )
-    df_norm = normalizar_fechas_ny(df_norm, source_col="_ts_src", preserve_utc_str_col=None).drop(columns=["_ts_src"])
-    return df_norm.to_dict(orient="records")
+    logger.info(
+        f"Silver SEC 10-K/10-Q publicado -> {len(silver_rows):,} filings en [{p.output_10k_10q_s3_key}]."
+    )
+    return {
+        "status": "completed",
+        "total_10k_10q_rows": len(silver_rows),
+        "output_local": str(p.output_10k_10q_local),
+        "output_s3_key": p.output_10k_10q_s3_key,
+    }
 
 
 async def ejecutar_sentimiento_sec(
@@ -311,7 +367,22 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--poll-interval", type=int, default=30)
     parser.add_argument("--no-wait", action="store_true")
     parser.add_argument("--batch-id", type=str, default=None)
+    parser.add_argument(
+        "--only-10kq",
+        action="store_true",
+        help="Publica únicamente el catálogo Silver 10-K/10-Q (coste $0, sin ejecutar 8-K).",
+    )
+    parser.add_argument(
+        "--include-10kq",
+        action="store_true",
+        help="Publica también el catálogo Silver 10-K/10-Q tras consolidar los 8-K.",
+    )
     args = parser.parse_args(argv)
+
+    if args.only_10kq:
+        res_10k = asyncio.run(publicar_silver_10k_10q())
+        logger.info(f"Resultado Silver 10-K/10-Q: {res_10k}")
+        return
 
     res = asyncio.run(
         ejecutar_sentimiento_sec(
@@ -324,6 +395,8 @@ def main(argv: list[str] | None = None) -> None:
             batch_id=args.batch_id,
         )
     )
+    if args.include_10kq and not args.dry_run:
+        res["silver_10k_10q"] = asyncio.run(publicar_silver_10k_10q())
     logger.info(f"Resultado ETL SEC: { {k: v for k, v in res.items() if k != 'cache_map'} }")
 
 
