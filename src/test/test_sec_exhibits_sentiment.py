@@ -8,10 +8,11 @@ import pytest
 
 from articulos.models.sentiment import AnthropicSentimentEngine, EntradaSentimiento
 from articulos.models.sentiment.system_prompt import format_user_prompt
-from sec.etl_sentimientos_sec import SecETLPaths, ejecutar_sentimiento_sec, main
+from sec.etl_sentimientos_sec import SecETLPaths, _normalizar_probabilidades, ejecutar_sentimiento_sec, main
 from sec.procesador_exhibits import (
     aplicar_embudo_estructural_sec,
     comprimir_anexo_sec,
+    extraer_filings_sin_anexo,
     preparar_entradas_sec,
     vincular_items_8k,
 )
@@ -284,3 +285,83 @@ def test_etl_sec_cli_main():
     with patch("sec.etl_sentimientos_sec.ejecutar_sentimiento_sec", new=AsyncMock(return_value={"status": "prepared"})) as m_etl:
         main(["--dry-run"])
         m_etl.assert_awaited_once()
+
+
+def test_extraer_filings_sin_anexo_y_higiene():
+    """Valida el rescate de filings 8-K huérfanos, normalización 'Item X.XX' y probabilidades."""
+    rows_8k = [
+        {
+            "accession_number": "acc-covered",
+            "ticker": "JPM",
+            "company_name": "JPMorgan Chase",
+            "filing_date": "2020-01-01",
+            "report_date": "2020-01-01",
+            "acceptance_date_time": "2020-01-01T12:00:00.000Z",
+            "item": "Item 8.01",
+            "item_description": "Other Events",
+            "content": "Already covered by an exhibit.",
+        },
+        {
+            "accession_number": "acc-orphan-sub",
+            "ticker": "WFC",
+            "company_name": "Wells Fargo",
+            "filing_date": "2016-12-14",
+            "report_date": "2016-12-13",
+            "acceptance_date_time": "2016-12-14T13:30:00.000Z",
+            "item": "8.01",
+            "item_description": "Other Events",
+            "content": (
+                "On December 13, 2016, the Federal Reserve Board and the FDIC determined that Wells Fargo "
+                "did not adequately remedy deficiencies in its resolution plan and imposed restrictions on "
+                "international activities and a $500 million civil money penalty."
+            ),
+        },
+        {
+            "accession_number": "acc-orphan-sub",
+            "ticker": "WFC",
+            "company_name": "Wells Fargo",
+            "filing_date": "2016-12-14",
+            "report_date": "2016-12-13",
+            "acceptance_date_time": "2016-12-14T13:30:00.000Z",
+            "item": "9.01",
+            "item_description": "Exhibits",
+            "content": "See exhibit index.",
+        },
+        {
+            "accession_number": "acc-orphan-ann",
+            "ticker": "BAC",
+            "company_name": "Bank of America",
+            "filing_date": "2019-05-01",
+            "report_date": "2019-05-01",
+            "acceptance_date_time": "2019-05-01T21:00:00.000Z",
+            "item": "Item 2.02",
+            "item_description": "Results",
+            "content": "A copy of the press release is furnished herewith as Exhibit 99.1.",
+        },
+    ]
+
+    res = extraer_filings_sin_anexo(rows_8k, acc_cubiertos={"acc-covered"})
+    by_acc = {r["accession_number"]: r for r in res}
+
+    assert set(by_acc.keys()) == {"acc-orphan-sub", "acc-orphan-ann"}
+    assert by_acc["acc-orphan-sub"]["funnel_stage"] == "llm_target_body"
+    assert by_acc["acc-orphan-sub"]["linked_item"] == "Item 8.01"
+    assert by_acc["acc-orphan-sub"]["resolved_8k_items"] == "Item 8.01, Item 9.01"
+    assert by_acc["acc-orphan-sub"]["exhibit_type"] == "PRIMARY_8K"
+    assert by_acc["acc-orphan-sub"]["exhibit_family"] == "BODY_8K"
+    assert "Federal Reserve Board" in by_acc["acc-orphan-sub"]["content"]
+
+    assert by_acc["acc-orphan-ann"]["funnel_stage"] == "deterministic_neutral_body"
+    assert by_acc["acc-orphan-ann"]["linked_item"] == "Item 2.02"
+
+    # Renormalización de probabilidades cuando suma != 1.0
+    p_pos, p_neg, p_neu = _normalizar_probabilidades(0.6, 0.3, 0.3)
+    assert round(p_pos + p_neg + p_neu, 4) == 1.0
+    assert p_pos == pytest.approx(0.5, abs=1e-4)
+
+    # Normalización de linked_item en vincular_items_8k
+    vinc = vincular_items_8k(
+        [{"accession_number": "acc-x", "filing_items": "9.01", "exhibit_type": "EX-4.1", "filing_date": "2020-01-01"}],
+        [],
+    )
+    assert vinc[0]["linked_item"] == "Item 9.01"

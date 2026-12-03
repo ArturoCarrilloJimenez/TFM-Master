@@ -14,6 +14,7 @@ from articulos.etl_multisource import normalizar_fechas_ny
 from articulos.models.sentiment import AnthropicSentimentEngine
 from sec.procesador_exhibits import (
     aplicar_embudo_estructural_sec,
+    extraer_filings_sin_anexo,
     preparar_entradas_sec,
     vincular_items_8k,
 )
@@ -64,6 +65,18 @@ def estimar_coste_batch_sec_usd(n_items: int, avg_in_tok: float = 662.0, avg_out
     return ((n_items * avg_in_tok) / 1e6) * BATCH_IN_USD_1M + ((n_items * avg_out_tok) / 1e6) * BATCH_OUT_USD_1M
 
 
+def _normalizar_probabilidades(p_pos: float, p_neg: float, p_neu: float) -> tuple[float, float, float]:
+    """Renormaliza las probabilidades de sentimiento si su suma se desvía >0.01 de 1.0."""
+    vals = [max(0.0, float(p_pos)), max(0.0, float(p_neg)), max(0.0, float(p_neu))]
+    total = sum(vals)
+    if total > 0 and abs(total - 1.0) > 0.01:
+        p0 = round(vals[0] / total, 4)
+        p1 = round(vals[1] / total, 4)
+        p2 = round(max(0.0, 1.0 - p0 - p1), 4)
+        return p0, p1, p2
+    return vals[0], vals[1], vals[2]
+
+
 def _registro_salida_sec(
     row: dict[str, Any],
     sent: dict[str, Any] | None = None,
@@ -87,13 +100,14 @@ def _registro_salida_sec(
         "input_hash": input_hash,
     }
     if sent is not None:
+        p_pos, p_neg, p_neu = _normalizar_probabilidades(sent["p_pos"], sent["p_neg"], sent["p_neu"])
         out.update(
             {
                 "sentiment_label": int(sent["sentiment_label"]),
                 "sentiment_score": float(sent["sentiment_score"]),
-                "p_pos": float(sent["p_pos"]),
-                "p_neg": float(sent["p_neg"]),
-                "p_neu": float(sent["p_neu"]),
+                "p_pos": p_pos,
+                "p_neg": p_neg,
+                "p_neu": p_neu,
                 "sentiment_motivo": str(sent["sentiment_motivo"]),
                 "sentiment_model": str(sent["sentiment_model"]),
                 "sentiment_prompt_ver": str(sent["sentiment_prompt_ver"]),
@@ -216,8 +230,18 @@ async def ejecutar_sentimiento_sec(
         raise RuntimeError("No se pudieron cargar los parquets SEC desde disco local ni desde R2.")
 
     rel_rows = aplicar_embudo_estructural_sec(vincular_items_8k(rows_ex, rows_8k))
-    llm_rows = [r for r in rel_rows if r["funnel_stage"] == "llm_target"]
-    det_neutral_rows = [r for r in rel_rows if r["funnel_stage"] == "deterministic_neutral_legal_debt"]
+    acc_cubiertos = {
+        str(r.get("accession_number") or "")
+        for r in rel_rows
+        if r["funnel_stage"] in {"llm_target", "deterministic_neutral_legal_debt"}
+    }
+    body_rows = extraer_filings_sin_anexo(rows_8k, acc_cubiertos)
+    all_rows = rel_rows + body_rows
+
+    llm_rows = [r for r in all_rows if r["funnel_stage"] in {"llm_target", "llm_target_body"}]
+    det_neutral_rows = [
+        r for r in all_rows if r["funnel_stage"] in {"deterministic_neutral_legal_debt", "deterministic_neutral_body"}
+    ]
 
     llm = engine or AnthropicSentimentEngine(prompt_version="sec_v2_rules", domain="sec")
     cache_actual = dict(cache_map) if cache_map is not None else await cargar_parquet_cache("input_hash", p.cache_local, p.cache_s3_key)
