@@ -18,6 +18,7 @@ from sec.procesador_exhibits import (
     preparar_entradas_sec,
     vincular_items_8k,
 )
+from shared.ids import generar_record_id
 from shared.logging import Logger
 from shared.parquet_cache import (
     cargar_parquet_cache,
@@ -25,6 +26,7 @@ from shared.parquet_cache import (
     guardar_parquet_cache,
     guardar_parquet_local_y_r2,
 )
+from shared.tickets import TICKETS
 
 logger = Logger("ETLSentimientosSEC")
 
@@ -86,6 +88,15 @@ def _normalizar_probabilidades(p_pos: float, p_neg: float, p_neu: float) -> tupl
     return vals[0], vals[1], vals[2]
 
 
+def _resolver_entidad_canonica(row: dict[str, Any]) -> tuple[str, str, str]:
+    """Resuelve `(ticker, company_name, cik)` canónicos desde `shared.tickets.TICKETS`."""
+    ticker = str(row.get("ticker") or "").strip().upper()
+    meta = TICKETS.get(ticker, {})
+    company_name = str(meta.get("name") or row.get("company_name") or "")
+    cik = str(meta.get("cik") or "")
+    return ticker, company_name, cik
+
+
 def _registro_salida_sec(
     row: dict[str, Any],
     sent: dict[str, Any] | None = None,
@@ -93,16 +104,22 @@ def _registro_salida_sec(
 ) -> dict[str, Any]:
     """Construye una fila homogénea SEC + sentimiento compatible con la capa Gold de artículos."""
     stage = str(row.get("funnel_stage") or "")
+    acc = str(row.get("accession_number") or "")
+    ticker, company_name, cik = _resolver_entidad_canonica(row)
+    exhibit_type = str(row.get("exhibit_type") or "")
+    source_ref = str(row.get("exhibit_url") or row.get("document_url") or exhibit_type).strip()
     out = {
-        "accession_number": str(row.get("accession_number") or ""),
-        "ticker": str(row.get("ticker") or ""),
-        "company_name": str(row.get("company_name") or ""),
+        "record_id": generar_record_id(ticker, acc, source_ref),
+        "accession_number": acc,
+        "ticker": ticker,
+        "company_name": company_name,
+        "cik": cik,
         "filing_date": str(row.get("filing_date") or ""),
         "report_date": str(row.get("report_date") or "")[:10],
         "acceptance_date_time": str(row.get("acceptance_date_time") or ""),
         "linked_item": str(row.get("linked_item") or ""),
         "resolved_8k_items": str(row.get("resolved_8k_items") or ""),
-        "exhibit_type": str(row.get("exhibit_type") or ""),
+        "exhibit_type": exhibit_type,
         "exhibit_family": str(row.get("exhibit_family") or ""),
         "exhibit_description": str(row.get("exhibit_description") or ""),
         "funnel_stage": stage,
@@ -230,12 +247,16 @@ def _normalizar_10k_10q_silver(rows_10k: list[dict[str, Any]]) -> list[dict[str,
         if not acc or acc in vistos:
             continue
         vistos.add(acc)
+        ticker, company_name, cik = _resolver_entidad_canonica(row)
+        form = str(row.get("form") or "")
         limpios.append(
             {
+                "record_id": generar_record_id(ticker, acc, form),
                 "accession_number": acc,
-                "ticker": str(row.get("ticker") or ""),
-                "company_name": str(row.get("company_name") or ""),
-                "form": str(row.get("form") or ""),
+                "ticker": ticker,
+                "company_name": company_name,
+                "cik": cik,
+                "form": form,
                 "filing_date": str(row.get("filing_date") or "")[:10],
                 "report_date": str(row.get("report_date") or "")[:10],
                 "acceptance_date_time": str(row.get("acceptance_date_time") or ""),
