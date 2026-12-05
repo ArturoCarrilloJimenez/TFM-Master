@@ -1,0 +1,129 @@
+# Diseño y Análisis Empírico de la Capa Gold (`gold/market_sentiment_2010_2023.parquet`)
+
+Este documento centraliza el análisis empírico realizado sobre nuestras capas Silver (`2010–2023`), las decisiones de ingeniería de características diseñadas para la Capa Gold y las referencias académicas (*peer-reviewed*) que respaldan cada ventana temporal.
+
+---
+
+## 1. Principios Rectores y Presupuesto Anti-Sobreajuste
+
+* **Objetivo predictivo:** Predecir antes de la apertura NYSE (`08:30–09:30 AM ET`) el rango de retorno logarítmico diario ($t+1$) a un **intervalo de confianza empírico del 80 %** $[y_{0.10}, y_{0.90}]$ mediante Regresión Cuantílica (`LightGBM` / `XGBoost`, *Pinball Loss*).
+* **Grano del panel Gold:** `(session_date, ticker)` para los Big 6 bancos de EE.UU. (`JPM`, `BAC`, `WFC`, `C`, `GS`, `MS`) en `2010–2023` ($\approx 21.132$ filas, usando `2009` exclusivamente como *warm-up* para ventanas *rolling*).
+* **Zero Data Leakage (regla estricta de alineación temporal):**
+  * **Mercado y Macro:** todas las variables cuantitativas van con `shift(1)` (conocidas al cierre de ayer `t-1`).
+  * **SEC y Artículos:** `premarket` (antes de `09:30 AM ET`) $\rightarrow$ impacta hoy (`t+0`); `intraday`, `afterhours` y **`date_only`** (sin hora exacta) $\rightarrow$ pasan estrictamente al **siguiente día hábil NYSE** (`t+1`).
+* **Zero Ticker Leakage:** El modelo debe generalizar entre bancos. Prohibido incluir `ticker`, precios brutos o conteos absolutos de noticias/volumen que delaten el tamaño mediático del banco (`WFC`/`MS`/`GS` tienen ~2× más noticias que `BAC`).
+* **Presupuesto contra sobreajuste:** Debido a la correlación diaria entre los 6 bancos ($\rho \approx 0.75\text{–}0.85$), el tamaño muestral efectivo en cada cola ($q_{0.10}$ y $q_{0.90}$) es de unos **`350–600` días extremos independientes**. Por ello fijamos:
+  * **Candidatas en Capa Gold:** `~35–40` variables limpias y ortogonales.
+  * **Modelo final (tras Boruta en *train*):** `15–25` variables, con validación **Walk-Forward** y `min_child_samples = 50–100`.
+
+---
+
+## 2. Bloque SEC EDGAR (Form 8-K, 10-Q y 10-K) — **DECISIÓN CERRADA**
+
+### 2.1 Evidencia Empírica sobre Nuestros Datos (`2.908` Form 8-K + `336` Form 10-K/10-Q)
+
+![Impacto Temporal Empírico de Filings SEC EDGAR](../../../img/impacto_temporal_sec.png)
+
+* **Baseline mercado (2010–2023):** `|log_ret_1d|` medio = **`136,7 bps`**; `|overnight_gap|` medio = **`77,4 bps`**.
+* **Dominio *Overnight*:** el **`69,4 %`** de los 8-K (`afterhours` + `premarket`) y el **`87,8 %`** de los 10-K/10-Q se publican fuera de horario regular.
+* **Ruido estructural filtrado:** el **`76,7 %`** de las `5.611` filas de 8-K son anexos legales/deuda (`deterministic_neutral_*`, `vol_ratio = 0.93×`). Solo 3 ítems (`Item 2.02`, `8.01`, `7.01`) concentran el **`98,2 %`** de la señal polar evaluada por LLM.
+* **Comportamiento real por tipo de documento:**
+  * **`Item 2.02` (*Earnings*, `n=360`):** `98,1 %` se presenta el día `0`. En `t+0` dispara la volatilidad a **`1.81×`** (`Gap abs. = 192 bps = 2.48×`) y el *spread* direccional a **`+77,5 bps`**. En `t+1` conserva **`1.17×`** y **`+26,3 bps`**. En `t+2` se normaliza (`0.92×`) y pasa a compresión post-resultados (`0.87×–0.92×`).
+  * **`Item 8.01` (*Other Events*, `n=438` LLM):** *spread* de **`+66,2 bps`** en `t+0` (fuente principal de malas noticias para $q_{0.10}$), agotado en `t+1` (`+5,8 bps`).
+  * **`Item 5.02` (*Directivos*, `n=255`):** `264/266` son neutros y presentan un desfase medio `filing_date - report_date` de **`1,76` días** (ya descontados por Bloomberg). Se excluye del sentimiento para no diluir `2.02`/`8.01`.
+  * **Form 10-Q (`n=252`) y Form 10-K (`n=84`):** Llegan una mediana de **`18` días** (10-Q) y **`39` días** (10-K) después del `Item 2.02`. En `t+0` del 10-K no hay choque (`0.89×`, efecto *Lazy Prices*), pero sí digestión de riesgo en **`t+1..t+3`** (`1.12×`, `1.13×`, **`1.20×`**), normalizada en `t+5` (`0.99×`). En 10-Q el repunte ocurre en **`t+0..t+2`** (`1.04×`, **`1.10×`**, **`1.10×`**), normalizado en `t+3` (`0.97×`).
+
+### 2.2 Variables Definitivas SEC para la Capa Gold (`9` columnas)
+
+> **Diseño sin sesgos manuales (simétrico con Artículos):**
+> * **Sin flags rígidas para 10-Q / 10-K:** En lugar de imponer cortes binarios fijos (`3d`/`5d`), se proporcionan contadores continuos separados (**`days_since_last_10q`** y **`days_since_last_10k`**) para que los árboles cuantílicos aprendan el corte óptimo (tanto la digestión aguda `t+1..t+3` como posibles efectos *Lazy Prices* más largos).
+> * **Media en `[t-3..t0]` sin dilución por ceros:** Dado que los 8-K son eventos espaciados (en >90 % de ventanas hay 0 o 1 evento), `sec_8k_sent_0_3d` calcula la **media simple exclusivamente sobre los 8-K sustantivos presentes en `[t-3..t0]`** (ignorando `NaN`, y devolviendo `NaN` si no hubo ninguno). El árbol conoce la antigüedad exacta gracias a `days_since_last_8k_llm`.
+
+| # | Variable Gold (SEC) | Tipo | Definición (en sesiones hábiles NYSE) | Rol en $[y_{0.10}, y_{0.90}]$ |
+| :---: | :--- | :---: | :--- | :--- |
+| 1 | **`sec_8k_sent_t0`** | `float` | Sentimiento medio hoy de ítems sustantivos LLM `{2.02, 8.01, 7.01, 1.01, 2.01, 2.05, 2.06}`; `NaN` si no hay. | Sesgo direccional inmediato (`+77 / +66 bps`). |
+| 2 | **`sec_8k_sent_max_t0`** | `float` | Máximo `sentiment_score` 8-K sustantivo en `t0` (`[-1, +1]`); `NaN` si no hay. | Captura rupturas alcistas $q_{0.90}$ (*beats*, M&A). |
+| 3 | **`sec_8k_sent_min_t0`** | `float` | Mínimo `sentiment_score` 8-K sustantivo en `t0` (`[-1, +1]`); `NaN` si no hay. | Protege cola bajista $q_{0.10}$ (multas, *impairments*). |
+| 4 | **`sec_8k_is_earnings_today`** | `0/1` | `1` en `t+0` de `Item 2.02` (*Results of Operations*). | Ensancha el túnel (`1.81×` vol, `2.48×` gap). |
+| 5 | **`sec_8k_sent_lag1`** | `float` | Sentimiento medio 8-K sustantivo de ayer (`t-1`); `NaN` si ayer no hubo. | Inercia en `t+1` (`+26 bps` en `2.02`). |
+| 6 | **`sec_8k_sent_0_3d`** | `float` | Media de 8-K sustantivos presentes en `[t-3..t0]` (ignorando días sin evento; `NaN` si vacío). | Arrastre / normalización en 4 sesiones sin diluir con ceros. |
+| 7 | **`days_since_last_8k_llm`** | `int` | Sesiones NYSE desde el último 8-K relevante evaluado por LLM (capado a `65`). | Informa al árbol la frescura exacta del último evento 8-K. |
+| 8 | **`days_since_last_10q`** | `int` | Sesiones NYSE desde el último Form 10-Q (capado a `90`). | Delega al árbol el corte de digestión (`t+0..t+2`) y ciclo trimestral. |
+| 9 | **`days_since_last_10k`** | `int` | Sesiones NYSE desde el último Form 10-K (capado a `252`, 1 año bursátil). | Delega al árbol tanto el pico `t+1..t+3` (`1.20×`) como efectos *Lazy Prices*. |
+
+*(El análisis textual profundo tipo "Lazy Prices" de 10-K y 10-Q queda documentado como **Trabajo Futuro** por operar en horizontes de 6–18 meses.)*
+
+---
+
+## 3. Bloque Artículos de Prensa (`27.350` Silver) — **DECISIÓN BASE CERRADA**
+
+### 3.1 Evidencia Empírica sobre Nuestros Datos (`10.855` días activos = `51,4 %` del panel)
+
+![Impacto Temporal Empírico de Artículos de Prensa](../../../img/impacto_temporal_articulos.png)
+
+* **Flujo semicontinuo:** A diferencia de la SEC, el `51,4 %` de los días tienen noticias (media `2,52` artículos/día activo), con balance sano (`27,6 %` pos, `46,1 %` neu, `26,3 %` neg).
+* **Hallazgo crítico por sesión (`market_session`):**
+  * **`premarket` (hoy):** **`+196,2 bps`** en `t+0` (`1.31×` vol, `1.54×` gap) seguido de **reversión `-29,4 bps`** en `t+1`.
+  * **`afterhours` (ayer $\rightarrow$ hoy):** **`+31,2 bps`** en `t+0` (`1.23×` vol) y `+12,4 bps` en `t+1`.
+  * **`date_only` (ayer $\rightarrow$ hoy, *Zero Data Leakage*):** **`+22,1 bps`** en `t+0`, absorbido en `t+1` (`+2,0 bps`).
+  * **`intraday` (ayer $\rightarrow$ hoy):** **`-18,9 bps`** en `t+0` (ya descontado durante la sesión de ayer $\rightarrow$ reversión a la media hoy).
+  * **Conclusión:** Separar sentimiento *overnight* fresco (`premarket` hoy + `afterhours` ayer) de `date_only` + `intraday` de ayer evita cancelar impulso (`+196 bps`) con reversión (`-19 bps`).
+* **Intensidad de noticias como predictor de volatilidad:** Días con `4+` noticias registran **`1.18×`** de volatilidad en `t+0` (`1.32×` gap) y mantienen volatilidad elevada hasta **`t+3`** (`1.06×–1.08×`). Para evitar *ticker leakage*, **no** se usa `news_count_t0` bruto sino **`news_rel_vol_20d`** (normalizado por banco).
+* **Asimetría Banca Universal vs. Banca de Inversión:** En `macro`, Banca Universal (`JPM, BAC, WFC, C`) registra `1.19×` vol y `+52,2 bps` frente a `1.01×` y `+23,6 bps` en Banca de Inversión (`GS, MS`); en `earnings`, `+46,8 bps` vs. `+17,5 bps`. Por categorías globales, `legal` persiste `t+0..t+3` y `credit` dispara la volatilidad (`1.28×–1.31×`).
+
+### 3.2 Cobertura Horaria por Año (`has_exact_time`) y Justificación del Enfoque de Doble Canal
+
+Una decisión crítica del diseño es **NO degradar todas las noticias a `date_only`** (pese a que el `58,1 %` del histórico carece de hora exacta). Los datos demuestran que degradar a `date_only` destruye el **`+196,2 bps`** de `premarket` reduciéndolo a **`+22,1 bps`** (**pérdida del ~89 % de la señal direccional**), y además rompe la coherencia con el sistema en producción (pre-apertura NYSE), donde el **100 %** de las noticias llegan con marca horaria exacta.
+
+| Periodo | `premarket` | `afterhours` | `intraday` | `date_only` | % con hora exacta | Implicación en *Walk-Forward* |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **2010–2013** | `928` | `908` | `2.633` | `793` | **`80,9 % – 89,7 %`** | Canal *overnight* muy denso |
+| **2014–2020** | `2.080` | `796` | `2.908` | `9.030` | **`30,9 % – 68,2 %`** | Convivencia equilibrada de ambos canales |
+| **2021–2022** | `118` | `80` | `108` | `3.734` | **`4,8 % – 11,7 %`** | Relevo automático vía `news_sent_general_t0` + `NaN` nativo en *overnight* |
+| **2023** | `283` | `327` | `281` | `2.343` | **`27,6 %`** | Recuperación de cobertura horaria |
+
+### 3.3 Tratamiento de Fines de Semana, Festivos y Días sin Noticias
+
+* **Días sin noticias (`48,6 %` del panel):** En las columnas de sentimiento (`overnight`, `general`, `max`, `min`) se deja **`NaN` nativo** (no `0.0`) para que LightGBM/XGBoost distingan *"ausencia de noticias / sin hora exacta en 2021–2022"* frente a *"noticias neutras (`0.0`)"*. En **`news_rel_vol_20d`** sí se imputa **`0.0`** (cero noticias es un valor real).
+* **Fines de semana y festivos (`days_since_prev_session` de Silver Mercado):**
+  * Valores reales en `2010–2023`: `1` día hábil normal (`16.566`), `2` festivo entre semana (`186`), `3` lunes tras fin de semana (`3.798`), `4` puente (`576`), `5` Huracán Sandy oct. 2012 (`6`).
+  * Como NYSE permanece cerrada desde el viernes `16:00 ET` hasta el lunes `09:30 ET`, **todo el bloque** (viernes `afterhours` + sábado + domingo + lunes `premarket`) es **100 % fresco** y se acumula en el `t+0` del lunes (`news_sent_overnight_t0`). Si el sábado hay pánico (`-0.80`) y el domingo calma (`+0.60`), la acumulación en `news_rel_vol_20d` junto con `news_sent_min_t0` / `news_sent_max_t0` y `days_since_prev_session = 3` captura exactamente la tensión que golpeará la apertura del lunes.
+  * Solo viernes `intraday` y viernes `date_only` van a `news_sent_general_t0` del lunes (al haber podido descontarse parcialmente el viernes).
+
+### 3.4 Variables Definitivas de Artículos para la Capa Gold (`7` columnas + `days_since_prev_session`)
+
+| # | Variable Gold (Artículos) | Tipo | Definición exacta (*Zero Data & Ticker Leakage*) | Rol en $[y_{0.10}, y_{0.90}]$ |
+| :---: | :--- | :---: | :--- | :--- |
+| 1 | **`news_sent_overnight_t0`** | `float` | Sentimiento medio **fresco** (`premarket` hoy + `afterhours` ayer + todo fin de semana/festivo cerrado); `NaN` si no hay. | Impulso puro sin descontar (`+196 bps` / `+31 bps`). |
+| 2 | **`news_sent_general_t0`** | `float` | Sentimiento medio de **`date_only` ayer + `intraday` ayer** (desplazado al día hábil siguiente); `NaN` si no hay. | Separa reversión post-`intraday` (`-18,9 bps`) y da cobertura en `2021–2022`. |
+| 3 | **`news_sent_decay_3d`** | `float` | EMA / *Sentiment Decay* ($T_{1/2} = 2\text{–}3\text{ d}$ hábiles NYSE) sobre el flujo diario global de noticias. | Captura la normalización/arrastre de `t0..t-3` sin duplicar `t-1`. |
+| 4 | **`news_sent_max_t0`** | `float` | Máximo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico alcista más fuerte para $q_{0.90}$. |
+| 5 | **`news_sent_min_t0`** | `float` | Mínimo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico bajista más fuerte para $q_{0.10}$ (y `max - min` = tensión). |
+| 6 | **`news_rel_vol_20d`** | `float` | `count_t0 / (count.shift(1).rolling(20, min_periods=1).mean() + 1.0)` (`0.0` si no hay noticias). | Anomalía de volumen normalizada por banco (**cero *ticker leakage***; `1.18×` vol). |
+| 7 | **`days_since_last_news`** | `int` | Sesiones NYSE desde el último artículo publicado (`0` si hoy hay noticias; capado a `30`). | Informa la frescura del flujo y detecta periodos silenciosos o parones del scraper. |
+
+### 3.5 Reglas Técnicas de Implementación (Calidad y Compatibilidad)
+
+1. **Cálculo correcto de la EMA en `news_sent_decay_3d`:** Aunque las columnas diarias de sentimiento conservan `NaN` nativo en días sin noticias, al calcular `ewm(halflife=3, adjust=False).mean()` se rellena temporalmente la serie intermedia con `0.0` (`daily_sent.fillna(0.0).ewm(...)`). Sin este paso, `pandas.ewm` congelaría el último sentimiento conocido durante los días silenciosos en lugar de hacerlo decaer hacia `0.0`.
+2. **Efecto borde en enero de 2010 (`days_since_last_*`):** A diferencia de Mercado y Macro (que cuentan con todo `2009` de *warm-up*), SEC y Artículos arrancan en enero de `2010`. Los `NaN` previos al primer evento de cada banco se inicializan en el tope de cada contador (`65` para `8k_llm`, `90` para `10q`, `252` para `10k` y `30` para `news`), evitando tanto valores nulos como ceros falsos al inicio del panel.
+3. **Compatibilidad con modelos fuera de LightGBM / XGBoost:** El Parquet Gold mantiene `NaN` nativo en las columnas diarias de sentimiento SEC y Artículos (óptimo para árboles con manejo nativo de ausentes). En la comparativa frente a modelos que no aceptan `NaN` (ej. `QuantileRandomForest` o regresión cuantílica lineal), se aplica `SimpleImputer(strategy="constant", fill_value=0.0)` exclusivamente dentro de su `Pipeline` de entrenamiento.
+
+> **Nota sobre paridad *train–serving* (hora de corte pre-apertura por definir):** Antes de fijar el cron de producción, convendrá alinear la hora exacta de ejecución operativa (p. ej., `08:30` vs. `09:15 AM ET`) con el umbral horario aplicado al histórico (`premarket`), de modo que los registros publicados entre el disparo del cron y las `09:30 AM ET` no generen desfase entre entrenamiento e inferencia real.
+
+---
+
+## 4. Fuentes Académicas (*Peer-Reviewed*) y a Qué Decisión Afectan
+
+| Estudio (*Peer-Reviewed*) | Hallazgo Cuantificable Principal | A Qué Decisión de Nuestra Capa Gold Afecta |
+| :--- | :--- | :--- |
+| **Ben-Rephael, A., Da, Z., Easton, P. D., & Israelsen, R. D. (2022).** *Who Pays Attention to SEC Form 8-K?* **The Accounting Review**, 97(5), 59–88. | **62,7 %–63,5 %** de los 8-K ya tienen cobertura en Bloomberg el día del evento (en prensa salta del 16 % al 33 % el día del filing; en `Item 5.02`, del 12 % al 43 %). En *large-caps*, la absorción es casi inmediata. | Justifica **excluir `Item 5.02`** del sentimiento 8-K (lag medio `1,76` d) y usar **ventanas cortas (`t0`, `lag1`, `0..3d`)** en vez de arrastres de semanas. |
+| **Lerman, A., & Livnat, J. (2010).** *The New Form 8-K Disclosures.* **Review of Accounting Studies**, 15(4), 752–778. | Volumen y volatilidad anormal concentrados en **`[0, +1]`** tras la reforma SEC de 2004 (plazo 4 días hábiles); solo ciertos ítems fundamentales muestran *drift*. | Respalda el bloque **SEC 8-K (`t0` y `lag1`)** y aislar **`Item 2.02`** (`sec_8k_is_earnings_today`). |
+| **Li, E. X., & Ramesh, K. (2009).** *Market Reaction Surrounding the Filing of Periodic SEC Reports.* **The Accounting Review**, 84(4), 1171–1208. | Los anuncios previos de resultados (8-K `2.02`) preemptan la reacción inmediata del 10-Q; en 10-K la reacción es mayor en ventanas de **~5 días** en cierre de periodo. | Explica por qué 10-Q/10-K llegan `18`/`39` días tras `2.02` sin choque en `t+0` y valida modelarlos con **contadores temporales sin NLP** en esta fase. |
+| **Griffin, P. A. (2003).** *Got Information? Investor Response to Form 10-K and Form 10-Q EDGAR Filings.* **Review of Accounting Studies**, 8(4), 433–460. | Exceso de retorno absoluto y volumen en **días `0`, `+1` y `+2`**, sistemáticamente más intenso en **10-K** que en **10-Q**. | Justifica separar **`days_since_last_10q`** y **`days_since_last_10k`** para diferenciar el impacto mayor del informe anual. |
+| **Loughran, T., & McDonald, B. (2011).** *When Is a Liability Not a Liability? Textual Analysis, Dictionaries, and 10-Ks.* **The Journal of Finance**, 66(1), 35–65. | Establecen **`[0, +3]` días hábiles** (4 sesiones) como ventana estándar de absorción de mercado tras la publicación de un Form 10-K. | Confirma el pico empírico `t+1..t+3` (`1.20×`) de nuestros 10-K que el árbol captura directamente vía **`days_since_last_10k`**. |
+| **Cohen, L., Malloy, C., & Nguyen, Q. (2020).** *Lazy Prices.* **The Journal of Finance**, 75(3), 1371–1415. | **Cero reacción** en `t+0` ante cambios textuales en 10-K/10-Q; deriva lenta de **6 a 18 meses** (hasta `188 bps/mes` de *alpha*). | Justifica que el análisis textual año-contra-año de 10-K/10-Q **no** encaja en predicción diaria $t+1$ y se documente como **Trabajo Futuro**. |
+| **Drake, M. S., Roulstone, D. T., & Thornock, J. R. (2015).** *The Determinants and Consequences of Information Acquisition via EDGAR.* **Contemporary Accounting Research**, 32(3), 1128–1161. | La descarga y atención en EDGAR se concentra en los primeros días tras el filing y decae rápidamente después. | Respalda usar ventanas cortas (`3d` / `5d`) para definir "publicación reciente" de 10-Q/10-K. |
+| **Heston, S. L., & Sinha, N. R. (2017).** *News vs. Sentiment: Predicting Stock Returns from News Stories.* **Financial Analysts Journal**, 73(3), 67–83. | Las noticias **diarias** predicen retornos solo **1 a 2 días**; las positivas se absorben rápido y las negativas muestran deriva más prolongada; el tono agregado semanal persiste más. | Explica el decaimiento en `t+1` de nuestros artículos y justifica separar el choque diario (`t0`) de una señal suavizada de **3 días** (`news_sent_decay_3d`) + **`news_sent_min_t0`**. |
+| **Tetlock, P. C. (2007) & Tetlock et al. (2008).** *Giving Content to Investor Sentiment* / *More Than Words.* **The Journal of Finance**, 62(3) & 63(3). | El pesimismo mediático genera presión a corto plazo con **reversión hacia fundamentales en ~4 días**; las noticias específicas de empresa se incorporan rápidamente. | Explica la reversión empírica en `t+1` de `premarket` (`-29,4 bps`) y en `t+0` de `intraday` de ayer (`-18,9 bps`), justificando **separar `overnight` de `intraday/date_only`**. |
+| **Glasserman, P., & Mamaysky, H. (2019).** *Does Unusual News Forecast Market Stress?* **Journal of Financial and Quantitative Analysis**, 54(5), 1937–1974. | Sobre **`360.000`** noticias de **50 grandes bancos/aseguradoras de EE.UU.**, demuestran que las **noticias inusuales negativas** predicen aumentos sostenidos de **volatilidad**. | Justifica **`news_rel_vol_20d`** (anomalía de volumen normalizada por banco) y **`news_sent_min_t0`** para calibrar el ancho del túnel $[y_{0.10}, y_{0.90}]$. |
+| **Lopez-Lira, A., & Tang, Y. (2023).** *Can ChatGPT Forecast Stock Price Movements?* **University of Florida / SSRN**. | El sentimiento extraído por **LLMs** sobre titulares corporativos predice retornos $t+1$ superando a FinBERT/diccionarios, especialmente en sesiones fuera de horario y noticias negativas. | Respalda nuestra arquitectura Silver con **`claude-haiku-5-5`** (`88,8 %` Acc vs. `60,1 %` FinBERT) y el foco en **`news_sent_overnight_t0`** (`+196,2 bps`). |
