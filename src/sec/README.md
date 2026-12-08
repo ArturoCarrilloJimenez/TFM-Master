@@ -16,7 +16,7 @@ flowchart TD
     FUN["procesador_exhibits.py + clasificador_estructural.py<br/>Enlace accession_number + Embudo $0 + Rescate sin anexo"]
     DET["Neutros deterministas ($0): 4.304 filas (76,7%)<br/>4.047 deuda/legal EX-* + 257 carátulas sin anexo"]
     LLM["etl_sentimientos_sec.py — Claude Haiku 5.5 (sec_v2_rules)<br/>Caché inmutable input_hash (1.307 únicos, ~$0,10 USD Batch)<br/>974 anexos sustantivos + 333 cuerpos 8-K rescatados"]
-    SLV["SILVER processed/sec/<br/>8k-exhibits-sentiment-2010-2023.parquet (5.611 x 25, 0 nulos)<br/>10k-10q-2010-2023.parquet (336 x 11, 0 nulos, coste $0)<br/>Cobertura 2.908/2.908 8-K + 336/336 10-K/10-Q | 100% has_exact_time=True"]
+    SLV["SILVER processed/sec/<br/>8k-exhibits-sentiment-2010-2023.parquet (5.611 x 27, 0 nulos)<br/>10k-10q-2010-2023.parquet (336 x 13, 0 nulos, coste $0)<br/>Cobertura 2.908/2.908 8-K + 336/336 10-K/10-Q | 100% has_exact_time=True"]
     GLD["GOLD gold/ (Fase 3)<br/>merge_asof Point-in-Time (NY ET) + agregación por sesión/item + flags 10-K/10-Q"]
 
     EDGAR --> DISC --> WSD --> PROC8K --> BRZ --> FUN
@@ -52,17 +52,19 @@ $env:PYTHONPATH="src"; uv run python -m sec.etl_sentimientos_sec --realtime
 
 ## 2. Diccionario de Variables Silver (`processed/sec/8k-exhibits-sentiment-2010-2023.parquet`)
 
-* **Granularidad:** 1 fila por unidad evaluable de Form 8-K (anexo `EX-*` o cuerpo consolidado `PRIMARY_8K` rescatado cuando el filing carece de anexos útiles): **`5.611` filas** cubriendo **`2.908` `accession_number` únicos**, con **`0` nulos** en las **`25` columnas**.
+* **Granularidad:** 1 fila por unidad evaluable de Form 8-K (anexo `EX-*` o cuerpo consolidado `PRIMARY_8K` rescatado cuando el filing carece de anexos útiles): **`5.611` filas** (`record_id` único: `5.611 / 5.611`) cubriendo **`2.908` `accession_number` únicos**, con **`0` nulos** en las **`27` columnas**.
 * **Cobertura temporal:** `2010-01-07` → `2023-12-19` (zona horaria oficial `America/New_York`, **100 %** con reloj oficial SEC al segundo).
 * **Distribución de polaridad final:** `5.055` neutros (`0`, incluye `4.304` deterministas `$0`), `325` positivos (`+1`) y `231` negativos (`-1`).
 
-### A. Identificadores regulatorios y entidad (3 columnas)
+### A. Identificadores regulatorios y entidad (5 columnas)
 
 | Columna | Tipo | Origen | Fórmula / Regla | Qué significa | Impacto: Corto (1–5d) / Medio (1–3m) / Largo (>6m) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
+| `record_id` | `string` | Silver (`shared.ids.generar_record_id`) | `SHA-256(ticker, accession_number, exhibit_url/PRIMARY_8K)[:24]` | Clave primaria determinista e idempotente por fila (simétrica con Silver Artículos; `5.611 / 5.611` únicos). | **Clave de trazabilidad** y auditoría en todos los plazos. |
 | `accession_number` | `string` | Bronze SEC (`SECEdgarAdapter`) | Identificador oficial único del filing en SEC EDGAR (`2.908` únicos). | Clave oficial para agrupar múltiples anexos pertenecientes al mismo Form 8-K. | **Clave de trazabilidad** y agregación por filing en todos los plazos. |
 | `ticker` | `string` | Bronze (`shared.tickets`) | Símbolo canónico (`BAC, C, GS, JPM, MS, WFC`). | Banco emisor del hecho relevante regulatorio. | **Clave de enlace** con `stocks` en Gold (no entra al modelo). |
-| `company_name` | `string` | Bronze (`shared.tickets`) | Razón social oficial registrada ante la SEC. | Referencia legible para auditoría y dashboard Streamlit. | Informativo / UI (no entra a ML). |
+| `company_name` | `string` | Silver (`shared.tickets`) | Razón social oficial canónica (`TICKETS[ticker]["name"]`). | Referencia legible para auditoría y dashboard Streamlit. | Informativo / UI (no entra a ML). |
+| `cik` | `string` | Silver (`shared.tickets`) | Código oficial SEC canónico (`TICKETS[ticker]["cik"]`, ej. `CIK0000019617`). | Clave de enlace regulatorio homogénea con Silver Artículos. | **Clave de enlace** regulatorio. |
 
 ### B. Trazabilidad temporal SEC y Wall Street — Zero Data Leakage (7 columnas)
 
@@ -103,13 +105,15 @@ $env:PYTHONPATH="src"; uv run python -m sec.etl_sentimientos_sec --realtime
 
 ## 3. Catálogo Silver 10-K / 10-Q (`processed/sec/10k-10q-2010-2023.parquet`)
 
-Para cumplir estrictamente con la Arquitectura Medallion (evitando que Gold consulte `raw/` directamente), `etl_sentimientos_sec.py --only-10kq` promociona el catálogo de informes periódicos a Silver a coste **`$0`** (`336` filas × `11` columnas, **`14,7 KB`**, **`0` nulos**, `56` filings exactos por banco: `84` `10-K` anuales + `252` `10-Q` trimestrales).
+Para cumplir estrictamente con la Arquitectura Medallion (evitando que Gold consulte `raw/` directamente), `etl_sentimientos_sec.py --only-10kq` promociona el catálogo de informes periódicos a Silver a coste **`$0`** (`336` filas × `13` columnas, **`0` nulos**, `56` filings exactos por banco: `84` `10-K` anuales + `252` `10-Q` trimestrales).
 
 | Columna | Tipo | Origen | Descripción y uso en Gold |
 | :--- | :--- | :--- | :--- |
+| `record_id` | `string` | Silver (`shared.ids.generar_record_id`) | Clave primaria determinista `SHA-256(ticker, accession_number, form)[:24]` (`336 / 336` únicos, simétrica con Silver Artículos y 8-K). |
 | `accession_number` | `string` | Bronze SEC | Clave única de deduplicación y trazabilidad SEC (`336` únicos). |
 | `ticker` | `string` | Bronze (`shared.tickets`) | Banco emisor (`BAC, C, GS, JPM, MS, WFC`). |
-| `company_name` | `string` | Bronze (`shared.tickets`) | Razón social oficial para auditoría y UI. |
+| `company_name` | `string` | Silver (`shared.tickets`) | Razón social oficial canónica (`TICKETS[ticker]["name"]`) para auditoría y UI. |
+| `cik` | `string` | Silver (`shared.tickets`) | Código oficial SEC canónico (`TICKETS[ticker]["cik"]`, ej. `CIK0000019617`). |
 | `form` | `string` | Bronze SEC | `10-K` (`84`) o `10-Q` (`252`) → genera los flags booleanos `is_10k_day` / `is_10q_day` en Gold. |
 | `filing_date` | `string` | Bronze SEC | Fecha calendario de registro ante EDGAR (`YYYY-MM-DD`). |
 | `report_date` | `string` | Bronze SEC | Fecha de cierre del periodo fiscal (permite medir retardo de presentación). |

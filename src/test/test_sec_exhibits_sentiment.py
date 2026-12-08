@@ -209,9 +209,14 @@ async def test_etl_sec_dry_run_y_realtime_mocked(tmp_path: Path):
         assert by_ext["EX-99.1"]["market_session"] == "afterhours"
         assert by_ext["EX-99.1"]["has_exact_time"] is True
         assert by_ext["EX-99.1"]["date"] == "2019-02-07 16:15:00"
+        assert len(by_ext["EX-99.1"]["record_id"]) == 24
+        assert by_ext["EX-99.1"]["cik"] == "CIK0000070858"
+        assert by_ext["EX-99.1"]["company_name"] == "Bank of America Corp /DE/"
         assert by_ext["EX-4.2"]["sentiment_label"] == 0
         assert by_ext["EX-4.2"]["market_session"] == "date_only"
         assert by_ext["EX-4.2"]["has_exact_time"] is False
+        assert by_ext["EX-4.2"]["cik"] == "CIK0000886982"
+        assert by_ext["EX-99.1"]["record_id"] != by_ext["EX-4.2"]["record_id"]
 
 
 @pytest.mark.asyncio
@@ -378,7 +383,7 @@ def test_extraer_filings_sin_anexo_y_higiene():
 
 @pytest.mark.asyncio
 async def test_publicar_silver_10k_10q_y_cli(tmp_path: Path):
-    """Valida deduplicación, 11 columnas Silver y normalización NY para 10-K/10-Q."""
+    """Valida deduplicación, 13 columnas Silver (con record_id y cik) y normalización NY para 10-K/10-Q."""
     rows_raw = [
         {
             "accession_number": "0000019617-23-000524",
@@ -429,9 +434,11 @@ async def test_publicar_silver_10k_10q_y_cli(tmp_path: Path):
 
     out_rows = saved[0]
     expected_cols = {
+        "record_id",
         "accession_number",
         "ticker",
         "company_name",
+        "cik",
         "form",
         "filing_date",
         "report_date",
@@ -443,6 +450,9 @@ async def test_publicar_silver_10k_10q_y_cli(tmp_path: Path):
     }
     assert set(out_rows[0].keys()) == expected_cols
     by_form = {r["form"]: r for r in out_rows}
+    assert len(by_form["10-Q"]["record_id"]) == 24
+    assert by_form["10-Q"]["record_id"] != by_form["10-K"]["record_id"]
+    assert by_form["10-Q"]["cik"] == "CIK0000019617"
     assert by_form["10-Q"]["market_session"] == "afterhours"
     assert by_form["10-Q"]["has_exact_time"] is True
     assert by_form["10-K"]["market_session"] == "premarket"
