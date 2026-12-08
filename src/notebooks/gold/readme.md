@@ -6,7 +6,7 @@ Este documento centraliza el análisis empírico realizado sobre nuestras capas 
 
 ## 1. Principios Rectores y Presupuesto Anti-Sobreajuste
 
-* **Objetivo predictivo:** Predecir antes de la apertura NYSE (`08:30–09:30 AM ET`) el rango de retorno logarítmico diario ($t+1$) a un **intervalo de confianza empírico del 80 %** $[y_{0.10}, y_{0.90}]$ mediante Regresión Cuantílica (`LightGBM` / `XGBoost`, *Pinball Loss*).
+* **Objetivo predictivo:** Predecir antes de la apertura NYSE (`08:30–09:30 AM ET`) el **salto logarítmico de cierre a apertura** (`target_overnight_gap` = cierre `16:00 ET` de ayer $\rightarrow$ apertura `09:30 AM ET` de hoy) a un **intervalo de confianza empírico del 80 %** $[y_{0.10}, y_{0.90}]$ mediante Regresión Cuantílica (`LightGBM` / `XGBoost`, *Pinball Loss*).
 * **Grano del panel Gold:** `(session_date, ticker)` para los Big 6 bancos de EE.UU. (`JPM`, `BAC`, `WFC`, `C`, `GS`, `MS`) en `2010–2023` ($\approx 21.132$ filas, usando `2009` exclusivamente como *warm-up* para ventanas *rolling*).
 * **Zero Data Leakage (regla estricta de alineación temporal):**
   * **Mercado y Macro:** todas las variables cuantitativas van con `shift(1)` (conocidas al cierre de ayer `t-1`).
@@ -18,7 +18,7 @@ Este documento centraliza el análisis empírico realizado sobre nuestras capas 
 
 ---
 
-## 2. Bloque SEC EDGAR (Form 8-K, 10-Q y 10-K) — **DECISIÓN CERRADA**
+## 2. Bloque SEC EDGAR (Form 8-K, 10-Q y 10-K)
 
 ### 2.1 Evidencia Empírica sobre Nuestros Datos (`2.908` Form 8-K + `336` Form 10-K/10-Q)
 
@@ -55,7 +55,7 @@ Este documento centraliza el análisis empírico realizado sobre nuestras capas 
 
 ---
 
-## 3. Bloque Artículos de Prensa (`27.350` Silver) — **DECISIÓN BASE CERRADA**
+## 3. Bloque Artículos de Prensa (`27.350` Silver)
 
 ### 3.1 Evidencia Empírica sobre Nuestros Datos (`10.855` días activos = `51,4 %` del panel)
 
@@ -96,7 +96,7 @@ Una decisión crítica del diseño es **NO degradar todas las noticias a `date_o
 | :---: | :--- | :---: | :--- | :--- |
 | 1 | **`news_sent_overnight_t0`** | `float` | Sentimiento medio **fresco** (`premarket` hoy + `afterhours` ayer + todo fin de semana/festivo cerrado); `NaN` si no hay. | Impulso puro sin descontar (`+196 bps` / `+31 bps`). |
 | 2 | **`news_sent_general_t0`** | `float` | Sentimiento medio de **`date_only` ayer + `intraday` ayer** (desplazado al día hábil siguiente); `NaN` si no hay. | Separa reversión post-`intraday` (`-18,9 bps`) y da cobertura en `2021–2022`. |
-| 3 | **`news_sent_decay_3d`** | `float` | EMA / *Sentiment Decay* ($T_{1/2} = 2\text{–}3\text{ d}$ hábiles NYSE) sobre el flujo diario global de noticias. | Captura la normalización/arrastre de `t0..t-3` sin duplicar `t-1`. |
+| 3 | **`news_sent_decay_3d`** | `float` | EMA / *Sentiment Decay* ($T_{1/2} = 2\text{–}3\text{ d}$ hábiles NYSE) sobre sesiones **previas (`<= t-1`, con `shift(1)`)**. | Captura el arrastre de los últimos 3 días sin solaparse ni mezclar el `overnight` fresco de `t0`. |
 | 4 | **`news_sent_max_t0`** | `float` | Máximo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico alcista más fuerte para $q_{0.90}$. |
 | 5 | **`news_sent_min_t0`** | `float` | Mínimo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico bajista más fuerte para $q_{0.10}$ (y `max - min` = tensión). |
 | 6 | **`news_rel_vol_20d`** | `float` | `count_t0 / (count.shift(1).rolling(20, min_periods=1).mean() + 1.0)` (`0.0` si no hay noticias). | Anomalía de volumen normalizada por banco (**cero *ticker leakage***; `1.18×` vol). |
@@ -112,7 +112,117 @@ Una decisión crítica del diseño es **NO degradar todas las noticias a `date_o
 
 ---
 
-## 4. Fuentes Académicas (*Peer-Reviewed*) y a Qué Decisión Afectan
+## 4. Bloque Cotizaciones y Calendario NYSE (`stocks_2009_2023.parquet`)
+
+### 4.1 Auditoría de Silver (`21` columnas $\rightarrow$ qué entra y qué queda prohibido)
+
+El dataset Silver `processed/yfinance/stocks_2009_2023.parquet` contiene **`22.644` filas** (`2009–2023`), de las cuales **`2009` (`252` sesiones)** actúa exclusivamente como *warm-up* para las ventanas móviles, garantizando **`0` valores nulos** en las **`21.132` sesiones** del panel Gold (`2010–2023`), incluso para la media móvil anual (`200d`).
+
+* **❌ Columnas PROHIBIDAS en bruto como *features* (`11` columnas):**
+  * `open, high, low, close, adj_close, adj_open, adj_high, adj_low, adj_factor` (`9`): **no estacionarias y fuente directa de *ticker leakage*** ($\eta^2 = 0,737$: `GS` cotiza en `$66–$375` frente a `BAC` en `$3,8–$44`). Se usan únicamente como materia prima para ratios adimensionales y gráficos.
+  * `volume` bruto (`1`): ***ticker leakage* severo** ($\eta^2 = 0,467$: mediana de `74,6 M` acciones/día en `BAC` frente a `3,1 M` en `GS`, `24×` menos). Se transforma en volumen relativo normalizado por banco (`log_rel_vol_20d`).
+  * `ticker` (`1`): clave de agrupación, nunca variable del modelo.
+* **🎯 Target único en Gold (sin `shift`, sesión `t`):**
+  * **`target_overnight_gap = overnight_gap`** ($\ln(\text{adj\_open}_t / \text{adj\_close}_{t-1})$, percentil 10 empírico = **`−1,09 %`**, percentil 90 empírico = **`+1,20 %`**): salto exacto de cierre de ayer (`16:00 ET`) a la apertura de hoy (`09:30 AM ET`), donde se descarga directamente toda la información *afterhours*, de fin de semana y *premarket* (SEC 8-K y prensa).
+
+### 4.2 Evidencia Empírica sobre Nuestros Datos (`N = 21.132` sesiones, 2010–2023)
+
+![Evidencia Empírica de Cotizaciones y Calendario NYSE](../../../img/impacto_cotizaciones_mercado.png)
+
+* **Motor nº 1 del ancho del túnel $[y_{0.10}, y_{0.90}]$:** Cuando `gk_vol_20d` (conocida al cierre `t-1`) pasa del **Quintil 1 (calma)** al **Quintil 5 (estrés)**, el ancho real del túnel del día siguiente se multiplica por **`2,6×`** (de **`2,70 %`** `[-1,33 %, +1,36 %]` a **`6,98 %`** `[-3,45 %, +3,54 %]`).
+* **Ranking empírico de correlación de Spearman frente a `|log_ret_1d(t)|` (todas con `shift(1)`):**
+  1. **`gk_vol_20d`**: **`+0,310`** *(supera a `rv_20d`, confirmando la mayor eficiencia estadística de Garman-Klass)*.
+  2. **`downside_vol_20d`**: **`+0,292`** *(supera a `rv_20d`, confirmando el efecto apalancamiento en caídas)*.
+  3. **`rv_20d`** y **`range_1d_t1`**: **`+0,286`** *(el rango máximo–mínimo del día anterior aporta tanta señal como la volatilidad mensual)*.
+  4. **`rv_60d`**: **`+0,269`** | **`rv_5d`**: **`+0,258`** | **`drawdown_60d`**: **`-0,248`** | **`dist_sma_200`**: **`-0,186`** | **`pos_in_range_20d`**: **`-0,167`**.
+* **Efecto Calendario NYSE (`days_since_prev_session`):** Tras un fin de semana (`3` días) el salto nocturno absoluto (`|overnight_gap|`) sube un **`+14 %`** (`74,9` $\rightarrow$ `85,3 bps`) y tras un puente festivo (`4` días) un **`+29 %`** (`96,8 bps`, con retorno absoluto de `154,3 bps`).
+
+![Validación Empírica de Variables Técnicas de Cotizaciones](../../../img/impacto_variables_tecnicas_cotizaciones.png)
+
+* **Validación visual de las variables técnicas menos intuitivas (`N = 21.132`):**
+  * **`pos_in_range_20d` (Panel A):** relación monotónica perfecta — cerrar en **mínimos del mes (`0.0–0.2`)** ensancha el túnel del día siguiente a **`5,30 %`** frente a **`3,35 %`** en máximos del mes (`+58 %`).
+  * **`drawdown_60d` (Panel B):** en correcciones trimestrales severas (**`< −15 %`**) el túnel real se multiplica por **`2,3×`** (`7,24 %` frente a `3,16 %` cerca de máximos).
+  * **`vol_ratio_5_60` (Panel C):** cuando la volatilidad semanal supera en `> 1,35×` a la trimestral (aceleración), la volatilidad de mañana salta a **`179 bps`** (ancho `5,1 %`) frente a **`122 bps`** (`3,8 %`) en compresión (`< 0,65`).
+  * **`clv_t1` (Panel D):** captura la reversión a corto plazo — cerrar ayer en **mínimos (`−1.0 a −0.6`)** precede a un rebote medio de **`+11,1 bps`** hoy (túnel `4,59 %`), mientras que cerrar en **máximos (`+0.6 a +1.0`)** precede a **`−5,2 bps`** (túnel `3,93 %`).
+  * **`log_rel_vol_20d`:** cuando el volumen relativo de ayer supera `+0,3` (pico de negociación), el ancho del túnel hoy salta a **`5,55 %`** (`184,8 bps`) frente a **`3,90 %`** en sesiones de bajo volumen.
+
+### 4.3 Variables Definitivas de Cotizaciones (`16`) y Calendario NYSE (`3`) para la Capa Gold
+
+> **Por qué ventanas `5d`, `20d` y `60d` en volatilidad (y `200d` solo en tendencia):** Seguimos la estructura **HAR-RV (*Corsi, 2009*)** en escalas semanal (`5d`), mensual (`20d`) y trimestral (`60d`, ciclo de resultados bancarios). En volatilidad se descarta `rv_200d` porque arrastraría "memoria fantasma" de crisis ocurridas 8–10 meses atrás; en cambio, **`dist_sma_200`** sí aporta una referencia estacionaria del régimen alcista/bajista anual sin nulos gracias al *warm-up* de `2009`.
+
+| # | Variable Gold | Origen | `shift(1)` | Fórmula / Definición | Qué aporta al túnel $[y_{0.10}, y_{0.90}]$ |
+| :---: | :--- | :--- | :---: | :--- | :--- |
+| 1 | **`log_ret_1d_t1`** | Silver directo | Sí | $\ln(\text{adj\_close}_{t-1} / \text{adj\_close}_{t-2})$ | Retorno total de ayer (inercia / reversión 1d). |
+| 2 | **`overnight_gap_t1`** | Silver directo | Sí | $\ln(\text{adj\_open}_{t-1} / \text{adj\_close}_{t-2})$ | Salto nocturno de ayer (33–42 % de la varianza diaria). |
+| 3 | **`clv_t1`** | Silver directo | Sí | $\frac{(C-L)-(H-C)}{H-L} \in [-1, +1]$ | *Close Location Value*: presión compradora (`+1`) o vendedora (`-1`) al cierre. |
+| 4 | **`range_1d_t1`** | Gold (`adj_H/L`) | Sí | $\ln(\text{adj\_high}_{t-1} / \text{adj\_low}_{t-1})$ | Amplitud **máx–mín del día anterior** ($\rho = +0,286$ con amplitud futura). |
+| 5 | **`rv_5d`** | Gold (`log_ret`) | Sí | `std(log_ret_1d, 5)` | Volatilidad realizada **corto plazo** (1 semana, HAR-RV). |
+| 6 | **`rv_20d`** | Gold (`log_ret`) | Sí | `std(log_ret_1d, 20)` | Volatilidad realizada **medio plazo** (1 mes, HAR-RV). |
+| 7 | **`rv_60d`** | Gold (`log_ret`) | Sí | `std(log_ret_1d, 60)` | Volatilidad realizada **largo plazo** (1 trimestre). |
+| 8 | **`gk_vol_20d`** | Gold (`adj_OHLC`) | Sí | $\sqrt{\frac{1}{20}\sum [0.5\ln(H/L)^2 - (2\ln 2 - 1)\ln(C/O)^2]}$ | Volatilidad intradía *Garman-Klass* 20d (top predictor: $\rho = +0,310$). |
+| 9 | **`vol_ratio_5_60`** | Gold (`rv_5/60`) | Sí | `rv_5d / (rv_60d + 1e-6)` | Aceleración (`>1`) o compresión (`<1`) de la volatilidad actual. |
+| 10 | **`downside_vol_20d`** | Gold (`log_ret<0`) | Sí | $\sqrt{\text{mean}_{20d}(\min(r, 0)^2)}$ | Semivolatilidad bajista (*leverage effect* $\rightarrow$ abre cola $q_{0.10}$). |
+| 11 | **`ret_5d`** | Gold (`log_ret`) | Sí | `sum(log_ret_1d, 5)` | Retorno acumulado **corto plazo** (1 semana). |
+| 12 | **`ret_20d`** | Gold (`log_ret`) | Sí | `sum(log_ret_1d, 20)` | Retorno acumulado **medio plazo** (1 mes). |
+| 13 | **`pos_in_range_20d`** | Gold (`adj_H/L/C`) | Sí | $\frac{C_{t-1} - \min_{20d}(L)}{\max_{20d}(H) - \min_{20d}(L)} \in [0, 1]$ | Posición en el rango **máx–mín de `20d`** (soportes/resistencias sin *leakage*). |
+| 14 | **`drawdown_60d`** | Gold (`adj_close`) | Sí | $C_{t-1} / \max_{60d}(C) - 1 \le 0$ | Caída desde el **máximo de `60d`** (detector de estrés/crisis, $\rho = -0,248$). |
+| 15 | **`dist_sma_200`** | Gold (`adj_close`) | Sí | $C_{t-1} / \text{SMA}_{200} - 1$ | Régimen de tendencia **anual** (alcista `>0` vs. bajista `<0`). |
+| 16 | **`log_rel_vol_20d`** | Gold (`volume`) | Sí | $\ln\big(\frac{\text{vol}_{t-1} + 1}{\text{ma20}(\text{vol})_{t-2} + 1}\big)$ | Actividad relativa normalizada por banco (**cero *ticker leakage***). |
+| 17 | **`days_since_prev_session`** | Silver directo | **No** | Días naturales cerrados (`1, 2, 3, 4, 5`) | Calendario NYSE conocido antes de abrir (+14 %/+29 % en *overnight gap*). |
+| 18 | **`is_quarter_end`** | Silver directo | **No** | `0/1` última sesión de mar, jun, sep o dic | *Window dressing* institucional y ajustes regulatorios de balance bancario. |
+| 19 | **`is_ex_dividend`** | Silver directo | **No** | `0/1` día de descuento del dividendo trimestral | Flujos atípicos de arbitraje y volumen en fechas ex-dividendo. |
+
+---
+
+## 5. Bloque Macroeconómico y Cruces con el Mercado (`macro_2009_2023.parquet`)
+
+### 5.1 Auditoría de Silver Macro (`3.774 × 9`, `0` nulos en `2010–2023`) y Descarte Anti-Sobreajuste
+
+* **❌ Qué NO entra en Gold (y por qué):**
+  * `spx_close` bruto: no estacionario (`1.100` en 2010 $\rightarrow$ `4.700` en 2023).
+  * `tnx_close` e `irx_close` brutos: en `2010–2021` estuvieron en `0–2,5 %` y en `2022–2023` saltaron al `4–5 %` (fuera de rango en *Walk-Forward*).
+  * `term_spread_10y_3m` en nivel: solo presenta **2 inversiones** en 14 años (`2019` y `2022–2023`); en predicción diaria $t+1$ un árbol podría usarlo para memorizar épocas/crisis concretas (driver estructural de medio/largo plazo, sustituido por variaciones estacionarias `tnx_chg_1d/5d`).
+  * `spx_rv_20d`: alta colinealidad (`~0,85`) con `vix_close_t1`, que ya supera su poder predictivo (`+0,319` vs. `+0,241`).
+  * `peers_ret_1d_t1` (*Leave-One-Out* entre los 6 bancos): descartada para evitar dependencia circular entre las entidades del panel y garantizar transferibilidad a cualquier banco externo usando únicamente el S&P 500 como benchmark independiente.
+
+### 5.2 Evidencia Empírica sobre Nuestros Datos (`N = 21.132`, 2010–2023)
+
+![Evidencia Empírica Macroeconómica](../../../img/impacto_macro_mercado.png)
+
+* **Predictor nº 1 absoluto del ancho del túnel (`vix_close_t1`, $\rho = +0,319$):** al pasar del Quintil 1 (`VIX 9–13`) al Quintil 5 (`VIX 23–83`), el ancho real del túnel del día siguiente se multiplica por **`2,64×`** (de **`2,66 %`** a **`7,01 %`**, `|ret|` de `82,8` a `230,7 bps`).
+* **Aceleración del pánico (`vix_ratio_20d`):** cuando el VIX supera en `> 1,15×` su media de 20 días (`n = 2.622`), el túnel real salta a **`5,61 %`** (`195 bps`) frente a **`3,71 %`** (`121 bps`) en régimen estable (`+51 %`).
+* **Sensibilidad bancaria continua (`beta_spx_60d`):** diferencia el perfil de riesgo de cada entidad sin *ticker leakage* (`MS: 1,50`, `C: 1,41`, `BAC: 1,40`, `GS: 1,26`, `JPM: 1,19`, `WFC: 1,17`).
+* **Sensibilidad a tipos largos (`tnx_chg_1d`):** correlación directa de **`+0,30` a `+0,38`** con los 6 bancos (`BAC: +0,38`, `JPM: +0,37`).
+
+### 5.3 Variables Definitivas Macro para la Capa Gold (`7` columnas, todas con `shift(1)`)
+
+| # | Variable Gold (Macro) | Origen | Fórmula / Definición (`shift(1)`) | Qué aporta al túnel $[y_{0.10}, y_{0.90}]$ |
+| :---: | :--- | :--- | :--- | :--- |
+| 1 | **`vix_close_t1`** | Silver Macro | Nivel de cierre del `^VIX` ayer (estacionario) | **Predictor nº 1** del ancho del túnel ($\rho = +0,319$; volatilidad implícita futura). |
+| 2 | **`vix_ratio_20d`** | Gold Macro | `vix_close / ma_20d(vix_close)` | Detecta repuntes súbitos de pánico (`>1,15` $\rightarrow$ túnel `5,61 %`). |
+| 3 | **`spx_log_ret_1d_t1`** | Silver Macro | Retorno diario del S&P 500 ayer | Pulso direccional externo e independiente de Wall Street. |
+| 4 | **`rel_ret_vs_spx_1d_t1`** | Gold (Cruce) | `log_ret_1d_t1 - spx_log_ret_1d_t1` | **Alpha idiosincrático del banco ayer** (separa shock propio vs. mercado). |
+| 5 | **`beta_spx_60d`** | Gold (Cruce) | $\text{Cov}_{60d}(r_{\text{banco}}, r_{\text{SPX}}) / \text{Var}_{60d}(r_{\text{SPX}})$ | Sensibilidad de riesgo continua del banco (cero *ticker leakage*). |
+| 6 | **`tnx_chg_1d_t1`** | Silver Macro | Variación diaria del bono 10 años (`^TNX`) | Reacción inmediata a inflación/Fed (correlación `+0,30` a `+0,38` con banca). |
+| 7 | **`tnx_chg_5d_t1`** | Gold Macro | `tnx_close - tnx_close.shift(5)` (estacionaria) | Presión semanal en tipos largos sin memorizar niveles de época. |
+
+---
+
+## 6. Resumen Global de la Capa Gold (`42` Candidatas + `1` Target)
+
+| Bloque | Nº Variables | Alineación Temporal | Papel Principal |
+| :--- | :---: | :--- | :--- |
+| **1. SEC EDGAR (`8-K`, `10-Q`, `10-K`)** | `9` | `premarket` $\rightarrow$ `t+0`; resto $\rightarrow$ `t+1` | Choque regulatorio, resultados `Item 2.02` y ciclos periódicos |
+| **2. Artículos de Prensa (`Claude`)** | `7` | `premarket` $\rightarrow$ `t+0`; resto + `date_only` $\rightarrow$ `t+1` | Sentimiento fresco *overnight*, reversión y anomalía de volumen |
+| **3. Cotizaciones (`stocks`)** | `16` | Estricto `shift(1)` (cierre `t-1`) | Volatilidad HAR-RV / Garman-Klass, rangos máx–mín, *drawdown* y liquidez |
+| **4. Calendario NYSE** | `3` | Sin `shift(1)` (conocido antes de abrir) | Fines de semana/puentes, cierres de trimestre y fechas ex-dividendo |
+| **5. Macro y Cruces S&P 500** | `7` | Estricto `shift(1)` (cierre `t-1`) | Volatilidad implícita `^VIX`, Beta 60d, Alpha vs. SPX y shocks `^TNX` |
+| **TOTAL CANDIDATAS GOLD** | **`42`** | **Zero Data & Ticker Leakage** | **Pasa por Boruta (solo *train*) $\rightarrow$ `15–25` variables finales** |
+| **Target ($y_t$)** | **`1`** | Apertura `09:30 AM ET` (sin `shift`) | `target_overnight_gap` ($\ln(\text{adj\_open}_t / \text{adj\_close}_{t-1})$) $\rightarrow$ cuantiles $[y_{0.10}, y_{0.90}]$ |
+
+---
+
+## 7. Fuentes Académicas (*Peer-Reviewed*) y a Qué Decisión Afectan
 
 | Estudio (*Peer-Reviewed*) | Hallazgo Cuantificable Principal | A Qué Decisión de Nuestra Capa Gold Afecta |
 | :--- | :--- | :--- |
@@ -127,3 +237,10 @@ Una decisión crítica del diseño es **NO degradar todas las noticias a `date_o
 | **Tetlock, P. C. (2007) & Tetlock et al. (2008).** *Giving Content to Investor Sentiment* / *More Than Words.* **The Journal of Finance**, 62(3) & 63(3). | El pesimismo mediático genera presión a corto plazo con **reversión hacia fundamentales en ~4 días**; las noticias específicas de empresa se incorporan rápidamente. | Explica la reversión empírica en `t+1` de `premarket` (`-29,4 bps`) y en `t+0` de `intraday` de ayer (`-18,9 bps`), justificando **separar `overnight` de `intraday/date_only`**. |
 | **Glasserman, P., & Mamaysky, H. (2019).** *Does Unusual News Forecast Market Stress?* **Journal of Financial and Quantitative Analysis**, 54(5), 1937–1974. | Sobre **`360.000`** noticias de **50 grandes bancos/aseguradoras de EE.UU.**, demuestran que las **noticias inusuales negativas** predicen aumentos sostenidos de **volatilidad**. | Justifica **`news_rel_vol_20d`** (anomalía de volumen normalizada por banco) y **`news_sent_min_t0`** para calibrar el ancho del túnel $[y_{0.10}, y_{0.90}]$. |
 | **Lopez-Lira, A., & Tang, Y. (2023).** *Can ChatGPT Forecast Stock Price Movements?* **University of Florida / SSRN**. | El sentimiento extraído por **LLMs** sobre titulares corporativos predice retornos $t+1$ superando a FinBERT/diccionarios, especialmente en sesiones fuera de horario y noticias negativas. | Respalda nuestra arquitectura Silver con **`claude-haiku-5-5`** (`88,8 %` Acc vs. `60,1 %` FinBERT) y el foco en **`news_sent_overnight_t0`** (`+196,2 bps`). |
+| **Corsi, F. (2009).** *A Simple Approximate Long-Memory Model of Realized Volatility.* **Journal of Financial Econometrics**, 7(2), 174–196. | Demuestra que combinar volatilidad realizada en **3 horizontes heterogéneos** (diario/semanal/mensual-trimestral, modelo **HAR-RV**) captura la memoria larga de la volatilidad mejor que modelos complejos GARCH. | Justifica nuestras 3 escalas **`rv_5d`, `rv_20d`, `rv_60d`** + **`vol_ratio_5_60`** (y descartar `rv_200d`). |
+| **Garman, M. B., & Klass, M. J. (1980).** *On the Estimation of Security Price Volatility from Historical Data.* **The Journal of Business**, 53(1), 67–78. | El estimador OHLC de volatilidad es hasta **7,4× más eficiente** estadísticamente que la desviación estándar clásica cierre-a-cierre al incorporar máximos, mínimos y aperturas. | Justifica **`gk_vol_20d`** (nuestro predictor nº 1 de amplitud del túnel con $\rho = +0,310$) y **`range_1d_t1`**. |
+| **Glosten, L. R., Jagannathan, R., & Runkle, D. E. (1993).** *On the Relation between the Expected Value and the Volatility of the Nominal Excess Return on Stocks.* **The Journal of Finance**, 48(5), 1779–1801. | Documentan el **efecto apalancamiento asimétrico** (*GJR-GARCH*): los retornos negativos aumentan la volatilidad futura significativamente más que los positivos de igual magnitud. | Justifica **`downside_vol_20d`** ($\rho = +0,292$, superior a `rv_20d`) y **`drawdown_60d`** para modelar la asimetría de la cola bajista $q_{0.10}$. |
+| **Lou, D., Polk, C., & Skouras, S. (2019).** *A Tug of War: Overnight versus Intraday Expected Returns.* **Journal of Financial Economics**, 134(1), 192–213. | Demuestran que los retornos *overnight* e intradía tienen dinámicas y participantes distintos, con persistencia diferenciada y fuerte peso del salto nocturno en la varianza diaria. | Justifica separar **`overnight_gap_t1`** de **`log_ret_1d_t1`** (33–42 % de la varianza diaria en nuestros 6 bancos). |
+| **French, K. R. (1980).** *Stock Returns and the Weekend Effect.* **Journal of Financial Economics**, 8(1), 55–69. | Documenta diferencias sistemáticas en la distribución de retornos y acumulación de información tras cierres de fin de semana y festivos frente a sesiones consecutivas. | Justifica incluir **`days_since_prev_session`** (`+14 %` en *gap* tras fin de semana y `+29 %` tras puentes festivos). |
+| **Whaley, R. E. (2009).** *Understanding the VIX.* **The Journal of Portfolio Management**, 35(3), 98–105. | Demuestra que el índice VIX (volatilidad implícita a 30d en opciones del S&P 500) actúa como predictor adelantado (*forward-looking*) del estrés y la volatilidad futura del mercado. | Justifica **`vix_close_t1`** (predictor nº 1 del proyecto, $\rho = +0,319$) y **`vix_ratio_20d`** (`+51 %` de ancho en shocks `>1,15`). |
+| **Sharpe, W. F. (1964).** *Capital Asset Prices: A Theory of Market Equilibrium under Conditions of Risk.* **The Journal of Finance**, 19(3), 425–442. | Formaliza el riesgo sistemático ($\beta$) frente al índice de mercado y el retorno idiosincrático residual ($\alpha$) como descomposición estándar del riesgo de un activo. | Justifica **`beta_spx_60d`** (diferencia perfil de riesgo de cada banco sin *ticker leakage*) y **`rel_ret_vs_spx_1d_t1`**. |
