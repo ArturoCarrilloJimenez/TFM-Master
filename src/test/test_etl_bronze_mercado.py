@@ -9,6 +9,7 @@ import pytest
 from infrastructure.compaction.parquet import ParquetCompactor
 from infrastructure.storage.base import BaseStorageRepository
 from mercado.etl_bronze import (
+    DEFAULT_CALENDAR_S3_KEY,
     DEFAULT_MACRO_S3_KEY,
     DEFAULT_STOCKS_S3_KEY,
     MercadoBronzeETL,
@@ -100,8 +101,25 @@ async def test_etl_bronze_macro_sin_copia_local():
 
     assert res["dataset"] == "macro"
     assert res["s3_key"] == DEFAULT_MACRO_S3_KEY
-    assert res["rows"] == 8  # 2 fechas x 4 tickers macro
+    assert res["rows"] == 16  # 2 fechas x 8 tickers macro (4 índices + 4 ETFs)
     assert DEFAULT_MACRO_S3_KEY in storage.objects
+
+
+@pytest.mark.asyncio
+async def test_etl_bronze_calendario_sube_json_a_r2():
+    """Verifica validación y subida del maestro oficial CPI/FOMC a R2."""
+    storage = _InMemoryStorage()
+    etl = MercadoBronzeETL(compactor=ParquetCompactor(), storage=storage)
+
+    res_dry = await etl.ejecutar_calendario(dry_run=True)
+    assert res_dry["dry_run"] is True
+    assert res_dry["cpi_count"] >= 180
+    assert res_dry["fomc_count"] >= 119
+    assert DEFAULT_CALENDAR_S3_KEY not in storage.objects
+
+    res = await etl.ejecutar_calendario(dry_run=False)
+    assert res["s3_key"] == DEFAULT_CALENDAR_S3_KEY
+    assert DEFAULT_CALENDAR_S3_KEY in storage.objects
 
 
 @pytest.mark.asyncio

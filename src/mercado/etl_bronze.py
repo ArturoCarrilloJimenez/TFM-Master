@@ -3,6 +3,7 @@
 import argparse
 import asyncio
 from collections.abc import Callable
+import json
 from pathlib import Path
 from typing import Any
 
@@ -22,8 +23,10 @@ logger = Logger("MercadoBronzeETL")
 
 DEFAULT_STOCKS_S3_KEY: str = "raw/yfinance/stocks_2009_2023.parquet"
 DEFAULT_MACRO_S3_KEY: str = "raw/yfinance/macro_2009_2023.parquet"
+DEFAULT_CALENDAR_S3_KEY: str = "raw/calendar/macro_calendar_us.json"
 DEFAULT_STOCKS_LOCAL_PATH: Path = Path("data/raw_stocks_2009_2023.parquet")
 DEFAULT_MACRO_LOCAL_PATH: Path = Path("data/raw_macro_2009_2023.parquet")
+DEFAULT_CALENDAR_LOCAL_PATH: Path = Path(__file__).resolve().parents[1] / "shared" / "macro_calendar_us.json"
 
 
 class MercadoBronzeETL:
@@ -149,7 +152,7 @@ class MercadoBronzeETL:
         local_path: Path | None = DEFAULT_MACRO_LOCAL_PATH,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Ejecuta la ingesta Bronze de benchmarks macroeconómicos (^VIX, ^GSPC, ^TNX, ^IRX)."""
+        """Ejecuta la ingesta Bronze de benchmarks macro y ETFs (^VIX, ^GSPC, ^TNX, ^IRX, HYG, LQD, KRE, TLT)."""
         return await self.ejecutar_ingesta(
             tickers=tickers or list(MACRO_TICKERS_DEFAULT),
             start_date=start_date,
@@ -159,6 +162,40 @@ class MercadoBronzeETL:
             dry_run=dry_run,
             nombre="macro",
         )
+
+    async def ejecutar_calendario(
+        self,
+        source_path: Path = DEFAULT_CALENDAR_LOCAL_PATH,
+        s3_key: str = DEFAULT_CALENDAR_S3_KEY,
+        dry_run: bool = False,
+    ) -> dict[str, Any]:
+        """Valida y publica el calendario macroeconómico oficial (CPI + FOMC) en R2."""
+        raw_bytes = source_path.read_bytes()
+        payload = json.loads(raw_bytes.decode("utf-8"))
+        cpi_dates = payload.get("cpi_release_dates", [])
+        fomc_dates = payload.get("fomc_scheduled_dates", [])
+        if not cpi_dates or not fomc_dates:
+            raise ValueError(f"Calendario macro inválido en [{source_path}]: faltan fechas CPI o FOMC.")
+
+        summary: dict[str, Any] = {
+            "dataset": "calendar",
+            "cpi_count": len(cpi_dates),
+            "fomc_count": len(fomc_dates),
+            "bytes": len(raw_bytes),
+            "s3_key": s3_key,
+            "dry_run": dry_run,
+        }
+        if dry_run:
+            logger.info(
+                f"[calendar] DRY-RUN: {len(cpi_dates)} fechas CPI y {len(fomc_dates)} FOMC ({len(raw_bytes):,} bytes)."
+            )
+            return summary
+
+        await self.storage.save(s3_key, raw_bytes)
+        logger.info(
+            f"[calendar] Subido a R2 [{s3_key}] | {len(cpi_dates)} CPI | {len(fomc_dates)} FOMC | {len(raw_bytes):,} bytes."
+        )
+        return summary
 
 
 async def run_bronze_pipeline(
@@ -186,6 +223,8 @@ async def run_bronze_pipeline(
                 local_path=DEFAULT_MACRO_LOCAL_PATH if save_local else None,
                 dry_run=dry_run,
             )
+        if dataset in {"calendar", "all"}:
+            resultados["calendar"] = await etl.ejecutar_calendario(dry_run=dry_run)
     finally:
         await etl.close()
     return resultados
@@ -193,9 +232,9 @@ async def run_bronze_pipeline(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="ETL Bronze de mercado (yfinance): bancos US Big 6 y benchmarks macro en formato panel largo."
+        description="ETL Bronze de mercado (yfinance): bancos US Big 6, macro+ETFs y calendario oficial CPI/FOMC."
     )
-    parser.add_argument("--dataset", choices=["stocks", "macro", "all"], default="all")
+    parser.add_argument("--dataset", choices=["stocks", "macro", "calendar", "all"], default="all")
     parser.add_argument("--start-date", default=DEFAULT_START_DATE, help="Fecha inicio YYYY-MM-DD (inclusive).")
     parser.add_argument("--end-date", default=DEFAULT_END_DATE, help="Fecha fin YYYY-MM-DD (exclusiva).")
     parser.add_argument("--dry-run", action="store_true", help="Valida descarga sin persistir en disco ni R2.")
