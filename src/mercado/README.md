@@ -1,6 +1,6 @@
 # Módulo de Mercado (`src/mercado/`) — Arquitectura y Diccionario de Variables Silver
 
-Módulo encargado de la ingesta, higienización y estandarización atómica de las cotizaciones bursátiles de los **US Big 6** (`JPM, BAC, WFC, C, GS, MS`) y de los **benchmarks macroeconómicos** (`^VIX, ^GSPC, ^TNX, ^IRX`) vía `yfinance`.
+Módulo encargado de la ingesta, higienización y estandarización atómica de las cotizaciones bursátiles de los **US Big 6** (`JPM, BAC, WFC, C, GS, MS`), de los **benchmarks y ETFs macroeconómicos** (`^VIX, ^GSPC, ^TNX, ^IRX, HYG, LQD, KRE, TLT`) vía `yfinance` y del **calendario macroeconómico oficial EE.UU.** (`CPI` BLS + `FOMC` programadas de la Reserva Federal).
 
 ---
 
@@ -9,22 +9,25 @@ Módulo encargado de la ingesta, higienización y estandarización atómica de l
 ```mermaid
 flowchart TD
     YF["Yahoo Finance (yfinance, auto_adjust=False)"]
+    CAL["Maestro oficial src/shared/macro_calendar_us.json<br/>(CPI BLS + FOMC programadas 2009-2027)"]
     EXT["yfinance_extractor.py — Extractor puro (panel largo, date32)"]
-    BRZ_ETL["etl_bronze.py — Orquestador Bronze (Parquet ZSTD)"]
-    BRZ["BRONZE raw/yfinance/ (2009-01-02 a 2023-12-29)<br/>stocks_2009_2023.parquet (22.644 x 8)<br/>macro_2009_2023.parquet (15.092 x 8)"]
-    SLV_ETL["etl_silver.py — Schema Enforcement + ajuste dividendos + métricas atómicas"]
-    SLV["SILVER processed/yfinance/ (Atómico, 0 NaN en 2010-2023)<br/>stocks_2009_2023.parquet (22.644 x 21)<br/>macro_2009_2023.parquet (3.774 x 9)"]
-    GLD["GOLD gold/ (Fase 3)<br/>Ventanas móviles + cruces Noticias/SEC + targets y(t+1)"]
+    BRZ_ETL["etl_bronze.py — Orquestador Bronze (Parquet ZSTD + JSON)"]
+    BRZ["BRONZE raw/ (2009-01-02 a 2023-12-29)<br/>raw/yfinance/stocks_2009_2023.parquet (22.644 x 8)<br/>raw/yfinance/macro_2009_2023.parquet (30.188 x 8)<br/>raw/calendar/macro_calendar_us.json (227 CPI, 151 FOMC)"]
+    SLV_ETL["etl_silver.py — Schema Enforcement + adj_close + calendario NYSE/Macro"]
+    SLV["SILVER processed/yfinance/ (Atómico, 0 NaN en 2010-2023)<br/>stocks_2009_2023.parquet (22.644 x 21)<br/>macro_2009_2023.parquet (3.774 x 19)"]
+    GLD["GOLD gold/ (Fase 3)<br/>Ventanas móviles + cruces Noticias/SEC + target_overnight_gap"]
 
     YF --> EXT --> BRZ_ETL --> BRZ --> SLV_ETL --> SLV --> GLD
+    CAL --> BRZ_ETL
 ```
 
 > **Por qué Silver es atómico (sin ventanas móviles ni targets):** siguiendo el contrato de Arquitectura Medallion, Silver conserva registros diarios 1 a 1 limpios y reutilizables (incluyendo el año `2009` de *warm-up*). De este modo, el mismo Silver sirve para predecir mañana (`t+1`), para horizontes de medio/largo plazo (1 semana, 1 mes, 1 trimestre) o para modelos alternativos (cierre puntual, cuantiles, clasificación) sin recomputar Bronze ni Silver.
 
 ### Comandos de ejecución
 ```powershell
-# 1. Ingesta Bronze (bancos + macro 2009-2023 -> Cloudflare R2)
+# 1. Ingesta Bronze (bancos + macro/ETFs + calendario CPI/FOMC -> Cloudflare R2)
 $env:PYTHONPATH="src"; uv run python -m mercado.etl_bronze --dataset all
+# (o individualmente: --dataset stocks | macro | calendar)
 
 # 2. Transformación Silver atómica (Bronze R2 -> Silver R2)
 $env:PYTHONPATH="src"; uv run python -m mercado.etl_silver
@@ -86,25 +89,38 @@ $env:PYTHONPATH="src"; uv run python -m mercado.etl_silver --no-local-backup --d
 
 ## 3. Diccionario de Variables Silver — Macro (`processed/yfinance/macro_2009_2023.parquet`)
 
-* **Granularidad:** 1 fila por `session_date` (`3.774` sesiones `2009-01-02` → `2023-12-29`), **alineación exacta 1:1** con `stocks_2009_2023.parquet`.
-* **Origen:** `raw/yfinance/macro_2009_2023.parquet` (`^VIX`, `^GSPC`, `^TNX`, `^IRX`).
-* **Tratamiento de festivos:** *forward-fill* (`ffill`) estrictamente causal sobre los 2 festivos de bonos en `^TNX` y `^IRX` (`0` huecos y `0` fuga de futuro).
+* **Granularidad:** 1 fila por `session_date` (`3.774` sesiones `2009-01-02` → `2023-12-29`, `19` columnas), **alineación exacta 1:1** con `stocks_2009_2023.parquet` y **`0` nulos** en `2010–2023`.
+* **Origen:** `raw/yfinance/macro_2009_2023.parquet` (4 índices `^VIX, ^GSPC, ^TNX, ^IRX` + 4 ETFs `HYG, LQD, KRE, TLT`) y `raw/calendar/macro_calendar_us.json` (maestro versionado en `src/shared/macro_calendar_us.json`).
+* **Tratamiento de dividendos y festivos:**
+  * *Forward-fill* (`ffill`) estrictamente causal sobre los festivos puntuales del mercado de bonos (`^TNX`/`^IRX`).
+  * Los 4 ETFs (`HYG`, `LQD`, `KRE`, `TLT`) usan **`adj_close`** (con fallback a `close`) para eliminar caídas artificiales en fechas ex-dividendo mensuales/trimestrales.
+  * El calendario oficial se mapea sobre `nyse_dates`: `is_cpi_day` vía `bisect_left` (absorbe incluso los CPI de Viernes Santo en la apertura del lunes siguiente) e `is_fomc_prev_day` vía `bisect_right` (primera sesión hábil NYSE tras cada anuncio FOMC programado, excluyendo reuniones de emergencia/canceladas).
 
 | Columna | Tipo | Origen Bronze | Fórmula | Qué significa en negocio bancario | Impacto: Corto (1–5d) / Medio (1–3m) / Largo (>6m) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `session_date` | `date32` | Calendario NYSE | Clave única diaria (`YYYY-MM-DD`). | Fecha oficial para unir con `stocks` en Gold. | **Clave de enlace** en todos los horizontes. |
-| `vix_close` | `double` | `macro` (`^VIX`, `close`) | Nivel al cierre del índice VIX. | **"Índice del miedo"** (volatilidad implícita a 30d del S&P 500). Cuando pasa del decil 1 al 10, el túnel real de los bancos se ensancha de `2,65 %` a `8,55 %`. | **Corto:** **MUY ALTO** (Top 4 predictor del ancho del túnel, $\rho = 0{,}318$). **Medio:** alto (define regímenes de estrés). **Largo:** medio (revierte a la media). |
-| `spx_close` | `double` | `macro` (`^GSPC`, `close`) | Nivel al cierre del S&P 500. | Referencia general de la bolsa estadounidense. | Referencia/base para calcular en Gold `spx_rv_20d` y `beta_spx_60d` (**no entra en bruto** a ML). |
-| `tnx_close` | `double` | `macro` (`^TNX`, `close` + `ffill`) | Rendimiento del bono del Tesoro EE.UU. a 10 años (%). | Referencia de tipos largos (hipotecas y créditos a largo plazo de la banca). | **Corto:** bajo-medio (riesgo de memorizar regímenes si entra el nivel en bruto; se valida en Gold con *Walk-Forward*). **Medio/Largo:** **alto** (condiciona el margen de intereses y valoración bancaria). |
-| `irx_close` | `double` | `macro` (`^IRX`, `close` + `ffill`) | Rendimiento de la letra del Tesoro EE.UU. a 3 meses (%). | Proxy del tipo oficial de la Fed y del coste de financiación a corto plazo (depósitos). | **Corto:** bajo. **Medio/Largo:** **alto** (marca el coste del dinero para los bancos y el ciclo de la Fed). |
-| `term_spread_10y_3m` | `double` | `tnx_close`, `irx_close` | $\text{tnx\_close}_t - \text{irx\_close}_t$ (en puntos porcentuales). | **Pendiente de la curva de tipos.** Positiva = negocio bancario sano (captan barato a corto, prestan caro a largo). Negativa = **curva invertida** (estrangula márgenes y anticipa miedo a recesión). | **Corto:** bajo-medio (solo 2 inversiones en 2010–2023: 2019 y 2022–2023; Boruta/Walk-Forward filtrarán su uso en `t+1`). **Medio/Largo:** **MUY ALTO** (driver macro estructural nº 1 de la banca). |
-| `spx_log_ret_1d` | `double` | `spx_close` | $\ln\left(\frac{\text{spx\_close}_t}{\text{spx\_close}_{t-1}}\right)$ | Retorno logarítmico diario del S&P 500. | **Corto:** alto al cruzarlo en Gold con cada banco (`beta_spx_60d` y `rel_ret_vs_spx_1d` para aislar el movimiento propio del banco). **Medio:** alto (base de `spx_rv_20d`). **Largo:** tendencia de mercado. |
-| `vix_log_chg_1d` | `double` | `vix_close` | $\ln\left(\frac{\text{vix\_close}_t}{\text{vix\_close}_{t-1}}\right)$ | Salto diario del miedo en Wall Street (`>0` repunte de pánico, `<0` calma). | **Corto:** **alto** (detecta shocks súbitos de volatilidad el mismo día). **Medio/Largo:** bajo (ruido diario). |
-| `tnx_chg_1d` | `double` | `tnx_close` | $\text{tnx\_close}_t - \text{tnx\_close}_{t-1}$ (pp). | Variación diaria del tipo a 10 años (reacción inmediata a datos de inflación/CPI o discursos de la Fed). | **Corto:** **alto** (correlación diaria directa de `+0,40` a `+0,50` con los 6 bancos). **Medio:** medio (`tnx_chg_5d/20d` en Gold). **Largo:** bajo. |
+| `vix_close` | `double` | `macro` (`^VIX`, `close`) | Nivel al cierre del índice VIX. | **"Índice del miedo"** (volatilidad implícita a 30d del S&P 500). | **Corto:** **MUY ALTO** (predictor nº 1 del ancho del túnel, $\rho = +0{,}352$ vs. `\|overnight_gap\|`). **Medio:** alto. |
+| `spx_close` | `double` | `macro` (`^GSPC`, `close`) | Nivel al cierre del S&P 500. | Referencia general de la bolsa estadounidense. | Base para retornos/beta en Gold (**no entra en bruto** a ML). |
+| `tnx_close` | `double` | `macro` (`^TNX`, `close` + `ffill`) | Rendimiento del bono del Tesoro EE.UU. a 10 años (%). | Referencia de tipos largos (hipotecas y crédito bancario). | **Corto:** no entra en nivel (riesgo de memorizar regímenes). **Medio/Largo:** alto. |
+| `irx_close` | `double` | `macro` (`^IRX`, `close` + `ffill`) | Rendimiento de la letra del Tesoro EE.UU. a 3 meses (%). | Proxy del tipo oficial de la Fed y coste de depósitos. | **Corto:** no entra en nivel. **Medio/Largo:** alto. |
+| `term_spread_10y_3m` | `double` | `tnx_close`, `irx_close` | $\text{tnx\_close}_t - \text{irx\_close}_t$ (pp). | **Pendiente de la curva de tipos** (positiva = sano, negativa = curva invertida). | **Corto:** solo 2 inversiones en 2010–2023 (excluida en nivel de Gold). **Medio/Largo:** muy alto. |
+| `spx_log_ret_1d` | `double` | `spx_close` | $\ln(\text{spx\_close}_t / \text{spx\_close}_{t-1})$ | Retorno logarítmico diario del S&P 500. | **Corto:** alto (`spx_ret_5d`, `beta_spx_60d`, `rel_ret_vs_spx_1d`). **Medio:** alto. |
+| `vix_log_chg_1d` | `double` | `vix_close` | $\ln(\text{vix\_close}_t / \text{vix\_close}_{t-1})$ | Salto diario del miedo en Wall Street. | **Corto:** alto (shocks puntuales de volatilidad). |
+| `tnx_chg_1d` | `double` | `tnx_close` | $\text{tnx\_close}_t - \text{tnx\_close}_{t-1}$ (pp). | Variación diaria del tipo a 10 años. | **Corto:** alto (correlación directa con banca ante datos macro). |
+| `hyg_adj_close` | `double` | `macro` (`HYG`, `adj_close`) | Cierre ajustado por dividendos del ETF *High Yield* (`iShares HYG`). | Precio total de bonos corporativos de alto rendimiento. | Base atómica para `hyg_log_ret_1d` y spreads de crédito en Gold (**no entra en bruto**). |
+| `lqd_adj_close` | `double` | `macro` (`LQD`, `adj_close`) | Cierre ajustado por dividendos del ETF *Investment Grade* (`iShares LQD`). | Precio total de bonos corporativos grado de inversión. | Base atómica para `lqd_log_ret_1d` y spreads de crédito en Gold (**no entra en bruto**). |
+| `kre_adj_close` | `double` | `macro` (`KRE`, `adj_close`) | Cierre ajustado por dividendos del ETF de Banca Regional (`SPDR KRE`). | Termómetro externo del sector bancario EE.UU. (sin acoplar Big 6). | Base atómica para `kre_log_ret_1d` y volatilidad sectorial en Gold (**no entra en bruto**). |
+| `tlt_adj_close` | `double` | `macro` (`TLT`, `adj_close`) | Cierre ajustado por dividendos del ETF de Bonos Tesoro 20+ años (`iShares TLT`). | Proxy líquido de la volatilidad de renta fija soberana (*MOVE Index*). | Base atómica para `tlt_log_ret_1d` y `tlt_rv_20d` en Gold (**no entra en bruto**). |
+| `hyg_log_ret_1d` | `double` | `hyg_adj_close` | $\ln(\text{hyg\_adj}_t / \text{hyg\_adj}_{t-1})$ | Retorno diario total de crédito *High Yield* (sin saltos ex-dividendo). | **Corto:** materia prima de `hyg_lqd_spread_5d_t1` en Gold (estrés crediticio privado). |
+| `lqd_log_ret_1d` | `double` | `lqd_adj_close` | $\ln(\text{lqd\_adj}_t / \text{lqd\_adj}_{t-1})$ | Retorno diario total de crédito *Investment Grade*. | **Corto:** pata segura del spread `HYG − LQD` en Gold. |
+| `kre_log_ret_1d` | `double` | `kre_adj_close` | $\ln(\text{kre\_adj}_t / \text{kre\_adj}_{t-1})$ | Retorno diario total de la banca regional EE.UU. | **Corto:** **alto** (`kre_vs_spx_1d_t1` y `kre_rv_20d_t1`, detecta crisis bancarias como SVB 2023). |
+| `tlt_log_ret_1d` | `double` | `tlt_adj_close` | $\ln(\text{tlt\_adj}_t / \text{tlt\_adj}_{t-1})$ | Retorno diario total de bonos soberanos largos. | **Corto:** **alto** (`tlt_rv_20d_t1` en Gold, $\rho = +0{,}190$ vs. `\|overnight_gap\|`). |
+| `is_cpi_day` | `bool` | `macro_calendar_us.json` | `session_date` alineado (`bisect_left`) con publicación IPC BLS (`08:30 AM ET`). | Día de publicación oficial de inflación EE.UU. (`168` sesiones en `2010–2023`). | **Corto:** interruptor programado de volatilidad en la apertura de **hoy** (`09:30 AM ET`). |
+| `is_fomc_prev_day` | `bool` | `macro_calendar_us.json` | 1ª sesión NYSE posterior (`bisect_right`) a reunión FOMC programada (`14:00 ET`). | Primera apertura tras decisión programada de la Fed (`111` sesiones en `2010–2023`). | **Corto:** captura la digestión *overnight* post-Fed sin *leakage* (excl. emergencias). |
 
 ---
 
 ## 4. Qué NO vive aquí (reservado para Capa Gold — Fase 3)
-* **Ventanas móviles (*rolling windows*):** `rv_5/10/20/60d`, `parkinson_5/20d`, `gk_5/20d`, `natr_14`, `downside/upside_vol_20d`, `dist_sma_20/50/200`, `macd_norm`, `rsi_14`, `bb_zscore_20`, `bb_width_20`, `drawdown_20/60d`, `log_rel_volume_20d`, `vix_ratio_20d`, `spx_rv_20d`, `beta_spx_60d`.
-* **Cruces entre tablas y negocio:** pares sectoriales Big 6 (*Leave-One-Out*), `is_investment_bank` (`GS, MS`), fusión *Point-in-Time* (`merge_asof`) con Silver Noticias (`Claude`) y Silver SEC 8-K.
-* **Targets del modelo ($y_{t+1}$):** `target_ret_c2c`, `target_ret_o2c` y recorte final a `2010–2023` (descartando el *warm-up* de `2009`).
+* **Ventanas móviles (*rolling windows*):** `rv_5/60d`, `gk_vol_20d`, `overnight_vol_20d`, `downside_vol_20d`, `vol_ratio_5_60`, `ret_5/20d`, `pos_in_range_20d`, `drawdown_60d`, `dist_sma_200`, `log_rel_vol_20d`, `amihud_rel_20_60`, `vix_ratio_20d`, `tlt_rv_20d_t1`, `hyg_lqd_spread_5d_t1`, `kre_vs_spx_1d_t1`, `kre_rv_20d_t1`, `spx_ret_5d_t1`, `beta_spx_60d`, `rel_ret_vs_spx_1d_t1`.
+* **Cruces entre tablas y negocio:** fusión temporal estricta (*Zero Data Leakage*) con Silver Noticias (`Claude`) y Silver SEC (`8-K`, `10-Q`, `10-K`).
+* **Target del modelo ($y_t$):** `target_overnight_gap` ($\ln(\text{adj\_open}_t / \text{adj\_close}_{t-1})$) y recorte final a `2010–2023` (descartando el *warm-up* de `2009`).

@@ -7,7 +7,9 @@ para el calentamiento de ventanas en Gold).
 
 import argparse
 import asyncio
+from bisect import bisect_left, bisect_right
 from datetime import date, timedelta
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -18,7 +20,12 @@ import pandas as pd
 from dependencies.dependencies import get_compactor, get_storage_repository
 from infrastructure.compaction.base import BaseDataCompactor
 from infrastructure.storage.base import BaseStorageRepository
-from mercado.etl_bronze import DEFAULT_MACRO_S3_KEY, DEFAULT_STOCKS_S3_KEY
+from mercado.etl_bronze import (
+    DEFAULT_CALENDAR_LOCAL_PATH,
+    DEFAULT_CALENDAR_S3_KEY,
+    DEFAULT_MACRO_S3_KEY,
+    DEFAULT_STOCKS_S3_KEY,
+)
 from shared.logging import Logger
 
 logger = Logger("MercadoSilverETL")
@@ -64,7 +71,20 @@ SILVER_MACRO_COLUMNS: tuple[str, ...] = (
     "spx_log_ret_1d",
     "vix_log_chg_1d",
     "tnx_chg_1d",
+    "hyg_adj_close",
+    "lqd_adj_close",
+    "kre_adj_close",
+    "tlt_adj_close",
+    "hyg_log_ret_1d",
+    "lqd_log_ret_1d",
+    "kre_log_ret_1d",
+    "tlt_log_ret_1d",
+    "is_cpi_day",
+    "is_fomc_prev_day",
 )
+
+MACRO_INDEX_TICKERS: tuple[str, ...] = ("^VIX", "^GSPC", "^TNX", "^IRX")
+MACRO_ETF_TICKERS: tuple[str, ...] = ("HYG", "LQD", "KRE", "TLT")
 
 
 def _to_date(value: Any) -> date:
@@ -233,19 +253,65 @@ def transformar_stocks_silver(rows: list[dict[str, Any]]) -> list[dict[str, Any]
     return records
 
 
+def _cargar_calendario_macro_local(path: Path = DEFAULT_CALENDAR_LOCAL_PATH) -> dict[str, Any]:
+    """Carga el calendario oficial CPI/FOMC desde el maestro versionado en `src/shared/`."""
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _mapear_flags_calendario_macro(
+    fechas_ordenadas: list[date],
+    macro_calendar: dict[str, Any],
+) -> tuple[set[date], set[date]]:
+    """Mapea fechas oficiales CPI y FOMC al calendario real de sesiones NYSE.
+
+    - CPI (08:30 AM ET): cae en la misma sesión si NYSE abre ese día, o en la primera
+      sesión hábil posterior si coincidió con cierre NYSE (p. ej. Viernes Santo).
+    - FOMC programada (14:00 ET): cae siempre en la primera sesión hábil NYSE estrictamente
+      posterior (robusto frente a festivos).
+    """
+    cpi_sessions: set[date] = set()
+    fomc_prev_sessions: set[date] = set()
+    if not fechas_ordenadas:
+        return cpi_sessions, fomc_prev_sessions
+
+    min_d, max_d = fechas_ordenadas[0], fechas_ordenadas[-1]
+
+    for raw_d in macro_calendar.get("cpi_release_dates", []):
+        d = _to_date(raw_d)
+        if d < min_d or d > max_d:
+            continue
+        idx = bisect_left(fechas_ordenadas, d)
+        if idx < len(fechas_ordenadas):
+            cpi_sessions.add(fechas_ordenadas[idx])
+
+    for raw_d in macro_calendar.get("fomc_scheduled_dates", []):
+        d = _to_date(raw_d)
+        if d < min_d or d > max_d:
+            continue
+        idx = bisect_right(fechas_ordenadas, d)
+        if idx < len(fechas_ordenadas):
+            fomc_prev_sessions.add(fechas_ordenadas[idx])
+
+    return cpi_sessions, fomc_prev_sessions
+
+
 def transformar_macro_silver(
     macro_rows: list[dict[str, Any]],
     nyse_dates: list[date] | None = None,
+    macro_calendar: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Transforma series macro Bronze (`^VIX`, `^GSPC`, `^TNX`, `^IRX`) a tabla diaria atómica.
+    """Transforma series macro Bronze (4 índices + 4 ETFs) y calendario oficial a tabla diaria atómica.
 
     Alinea exactamente al calendario NYSE (`nyse_dates`) rellenando festivos puntuales del mercado
-    de bonos (`^TNX`/`^IRX`) mediante `ffill` sin fuga de futuro, y calcula `term_spread_10y_3m`
-    y variaciones atómicas de 1 día.
+    de bonos (`^TNX`/`^IRX`) mediante `ffill` sin fuga de futuro. Usa `close` para índices y
+    `adj_close` (con fallback a `close`) para los ETFs (`HYG`, `LQD`, `KRE`, `TLT`) para evitar
+    caídas artificiales por dividendos mensuales/trimestrales.
 
     Args:
         macro_rows: Registros crudos descompactados desde `raw/yfinance/macro_*.parquet`.
         nyse_dates: Lista opcional de fechas NYSE objetivo (procedentes de `stocks_silver`).
+        macro_calendar: Diccionario con `cpi_release_dates` y `fomc_scheduled_dates`. Si es None,
+            se carga automáticamente desde `src/shared/macro_calendar_us.json`.
 
     Returns:
         list[dict[str, Any]]: Registros macro diarios ordenados por `session_date`.
@@ -258,31 +324,50 @@ def transformar_macro_silver(
     df["ticker"] = df["ticker"].astype(str).str.strip()
     df = df.drop_duplicates(subset=["session_date", "ticker"], keep="last")
 
-    required_macro = ("^VIX", "^GSPC", "^TNX", "^IRX")
-    piv = df.pivot(index="session_date", columns="ticker", values="close").sort_index()
-    missing = [tk for tk in required_macro if tk not in piv.columns]
+    required_macro = MACRO_INDEX_TICKERS + MACRO_ETF_TICKERS
+    piv_close = df.pivot(index="session_date", columns="ticker", values="close").sort_index()
+    if "adj_close" in df.columns:
+        piv_adj = df.pivot(index="session_date", columns="ticker", values="adj_close").sort_index()
+        piv_adj = piv_adj.combine_first(piv_close)
+    else:
+        piv_adj = piv_close
+
+    missing = [tk for tk in required_macro if tk not in piv_close.columns]
     if missing:
         raise ValueError(f"Series macro obligatorias ausentes en Bronze macro: {missing}")
 
     if nyse_dates:
         target_index = sorted(set(nyse_dates))
-        piv = piv.reindex(target_index)
+        piv_close = piv_close.reindex(target_index)
+        piv_adj = piv_adj.reindex(target_index)
 
     # Forward-fill estrictamente causal para festivos del mercado de bonos (^TNX/^IRX)
-    piv = piv.ffill()
-    if piv[list(required_macro)].isna().any().any():
-        nulos = piv[list(required_macro)].isna().sum()
-        raise ValueError(f"Nulos persistentes en Bronze macro tras ffill: {nulos[nulos > 0].to_dict()}")
+    piv_close = piv_close.ffill()
+    piv_adj = piv_adj.ffill()
+    if piv_close[list(MACRO_INDEX_TICKERS)].isna().any().any():
+        nulos = piv_close[list(MACRO_INDEX_TICKERS)].isna().sum()
+        raise ValueError(f"Nulos persistentes en índices macro tras ffill: {nulos[nulos > 0].to_dict()}")
+    if piv_adj[list(MACRO_ETF_TICKERS)].isna().any().any():
+        nulos = piv_adj[list(MACRO_ETF_TICKERS)].isna().sum()
+        raise ValueError(f"Nulos persistentes en ETFs macro tras ffill: {nulos[nulos > 0].to_dict()}")
 
-    out = pd.DataFrame(index=piv.index)
-    out["vix_close"] = piv["^VIX"]
-    out["spx_close"] = piv["^GSPC"]
-    out["tnx_close"] = piv["^TNX"]
-    out["irx_close"] = piv["^IRX"]
-    out["term_spread_10y_3m"] = piv["^TNX"] - piv["^IRX"]
-    out["spx_log_ret_1d"] = np.log(piv["^GSPC"] / piv["^GSPC"].shift(1))
-    out["vix_log_chg_1d"] = np.log(piv["^VIX"] / piv["^VIX"].shift(1))
-    out["tnx_chg_1d"] = piv["^TNX"] - piv["^TNX"].shift(1)
+    cal = macro_calendar if macro_calendar is not None else _cargar_calendario_macro_local()
+    fechas_ordenadas = list(piv_close.index)
+    cpi_sessions, fomc_prev_sessions = _mapear_flags_calendario_macro(fechas_ordenadas, cal)
+
+    out = pd.DataFrame(index=piv_close.index)
+    out["vix_close"] = piv_close["^VIX"]
+    out["spx_close"] = piv_close["^GSPC"]
+    out["tnx_close"] = piv_close["^TNX"]
+    out["irx_close"] = piv_close["^IRX"]
+    out["term_spread_10y_3m"] = piv_close["^TNX"] - piv_close["^IRX"]
+    out["spx_log_ret_1d"] = np.log(piv_close["^GSPC"] / piv_close["^GSPC"].shift(1))
+    out["vix_log_chg_1d"] = np.log(piv_close["^VIX"] / piv_close["^VIX"].shift(1))
+    out["tnx_chg_1d"] = piv_close["^TNX"] - piv_close["^TNX"].shift(1)
+
+    for tk, prefix in (("HYG", "hyg"), ("LQD", "lqd"), ("KRE", "kre"), ("TLT", "tlt")):
+        out[f"{prefix}_adj_close"] = piv_adj[tk]
+        out[f"{prefix}_log_ret_1d"] = np.log(piv_adj[tk] / piv_adj[tk].shift(1))
 
     records: list[dict[str, Any]] = []
     for session_d, row in out.iterrows():
@@ -297,6 +382,16 @@ def transformar_macro_silver(
                 "spx_log_ret_1d": _to_opt_float(row["spx_log_ret_1d"]),
                 "vix_log_chg_1d": _to_opt_float(row["vix_log_chg_1d"]),
                 "tnx_chg_1d": _to_opt_float(row["tnx_chg_1d"]),
+                "hyg_adj_close": float(row["hyg_adj_close"]),
+                "lqd_adj_close": float(row["lqd_adj_close"]),
+                "kre_adj_close": float(row["kre_adj_close"]),
+                "tlt_adj_close": float(row["tlt_adj_close"]),
+                "hyg_log_ret_1d": _to_opt_float(row["hyg_log_ret_1d"]),
+                "lqd_log_ret_1d": _to_opt_float(row["lqd_log_ret_1d"]),
+                "kre_log_ret_1d": _to_opt_float(row["kre_log_ret_1d"]),
+                "tlt_log_ret_1d": _to_opt_float(row["tlt_log_ret_1d"]),
+                "is_cpi_day": session_d in cpi_sessions,
+                "is_fomc_prev_day": session_d in fomc_prev_sessions,
             }
         )
     return records
@@ -357,27 +452,44 @@ class MercadoSilverETL:
         )
         return summary
 
+    async def _cargar_calendario_macro(self, calendar_bronze_key: str) -> dict[str, Any]:
+        """Lee el calendario macro oficial desde R2 con fallback al maestro local en `src/shared/`."""
+        try:
+            raw_cal_bytes = await self.storage.get(calendar_bronze_key)
+            return json.loads(raw_cal_bytes.decode("utf-8"))
+        except Exception as exc:
+            logger.warning(
+                f"Calendario [{calendar_bronze_key}] no disponible en R2 ({exc}); usando maestro local [{DEFAULT_CALENDAR_LOCAL_PATH}]."
+            )
+            return _cargar_calendario_macro_local()
+
     async def ejecutar(
         self,
         stocks_bronze_key: str = DEFAULT_STOCKS_S3_KEY,
         macro_bronze_key: str = DEFAULT_MACRO_S3_KEY,
+        calendar_bronze_key: str = DEFAULT_CALENDAR_S3_KEY,
         stocks_silver_key: str = DEFAULT_SILVER_STOCKS_S3_KEY,
         macro_silver_key: str = DEFAULT_SILVER_MACRO_S3_KEY,
         stocks_local_path: Path | None = DEFAULT_SILVER_STOCKS_LOCAL_PATH,
         macro_local_path: Path | None = DEFAULT_SILVER_MACRO_LOCAL_PATH,
         dry_run: bool = False,
     ) -> dict[str, dict[str, Any]]:
-        """Ejecuta el pipeline Silver completo leyendo ambos Bronze desde R2."""
-        logger.info(f"Leyendo Bronze desde R2: [{stocks_bronze_key}] y [{macro_bronze_key}]...")
+        """Ejecuta el pipeline Silver completo leyendo Bronze (stocks, macro y calendario) desde R2."""
+        logger.info(f"Leyendo Bronze desde R2: [{stocks_bronze_key}], [{macro_bronze_key}] y [{calendar_bronze_key}]...")
         raw_stocks_bytes = await self.storage.get(stocks_bronze_key)
         raw_macro_bytes = await self.storage.get(macro_bronze_key)
+        macro_calendar = await self._cargar_calendario_macro(calendar_bronze_key)
 
         stocks_bronze = self.compactor.decompact(raw_stocks_bytes)
         macro_bronze = self.compactor.decompact(raw_macro_bytes)
 
         stocks_silver = transformar_stocks_silver(stocks_bronze)
         nyse_dates = sorted({r["session_date"] for r in stocks_silver})
-        macro_silver = transformar_macro_silver(macro_bronze, nyse_dates=nyse_dates)
+        macro_silver = transformar_macro_silver(
+            macro_bronze,
+            nyse_dates=nyse_dates,
+            macro_calendar=macro_calendar,
+        )
 
         res_stocks = await self._persistir(
             rows=stocks_silver,
