@@ -315,10 +315,20 @@ async def ejecutar_sentimiento_sec(
     body_rows = extraer_filings_sin_anexo(rows_8k, acc_cubiertos)
     all_rows = rel_rows + body_rows
 
-    llm_rows = [r for r in all_rows if r["funnel_stage"] in {"llm_target", "llm_target_body"}]
-    det_neutral_rows = [
-        r for r in all_rows if r["funnel_stage"] in {"deterministic_neutral_legal_debt", "deterministic_neutral_body"}
+    # Sin asunción de neutralidad heurística: todos los registros no duplicados/vacíos pasan por LLM
+    # (reciclando caché existente y dejando fuera solo `dedup_secondary_ex99` y `discard_empty_or_error`).
+    llm_rows = [
+        r
+        for r in all_rows
+        if r["funnel_stage"]
+        in {
+            "llm_target",
+            "llm_target_body",
+            "deterministic_neutral_legal_debt",
+            "deterministic_neutral_body",
+        }
     ]
+    det_neutral_rows: list[dict[str, Any]] = []
 
     llm = engine or AnthropicSentimentEngine(prompt_version="sec_v2_rules", domain="sec")
     cache_actual = dict(cache_map) if cache_map is not None else await cargar_parquet_cache("input_hash", p.cache_local, p.cache_s3_key)
