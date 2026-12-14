@@ -94,7 +94,8 @@ GOLD_SEC_COLUMNS: tuple[str, ...] = (
 
 GOLD_NEWS_COLUMNS: tuple[str, ...] = (
     "news_sent_overnight_t0",
-    "news_sent_general_t0",
+    "news_sent_intraday_prev_t0",
+    "news_sent_date_only_t0",
     "news_sent_decay_3d",
     "news_sent_max_t0",
     "news_sent_min_t0",
@@ -158,7 +159,8 @@ GOLD_NULLABLE_SENTIMENT_COLUMNS: frozenset[str] = frozenset(
         "sec_8k_sent_t0",
         "sec_8k_sent_prev_1_3d",
         "news_sent_overnight_t0",
-        "news_sent_general_t0",
+        "news_sent_intraday_prev_t0",
+        "news_sent_date_only_t0",
         "news_sent_max_t0",
         "news_sent_min_t0",
     }
@@ -204,16 +206,17 @@ def mapear_eventos_a_sesion(
     nyse_dates: list[date],
     cutoff_time: str = DEFAULT_CUTOFF_TIME,
 ) -> pd.DataFrame:
-    """Asigna cada evento (SEC o Prensa) a su sesión NYSE efectiva y canal (`overnight`/`general`).
+    """Asigna cada evento (SEC o Prensa) a su sesión NYSE efectiva y canal (`overnight`/`intraday`/`date_only`).
 
     Reglas anti-leakage estrictas:
     - Si `has_exact_time == False` (`date_only`): se ignora la hora ficticia (`00:00`) y se mapea
-      a la **primera sesión NYSE estrictamente posterior** a su fecha en canal `general`.
+      a la **primera sesión NYSE estrictamente posterior** a su fecha en canal `date_only`
+      (variable exclusiva de entrenamiento; en producción YFinance/Benzinga siempre traen hora).
     - Si `has_exact_time == True`: se busca la primera sesión NYSE cuya hora de corte
       (`cutoff_time`, por defecto `09:30 AM ET`) es estrictamente posterior al timestamp del evento.
       - Si el evento ocurrió después del cierre (`16:00 ET`) de la sesión NYSE anterior (incluye
         `afterhours` previo, fines de semana, festivos y `premarket` de hoy), va a `overnight`.
-      - En caso contrario (ocurrió durante horario regular anterior), va a `general`.
+      - En caso contrario (ocurrió durante horario regular anterior), va a `intraday`.
 
     Args:
         df_events: DataFrame con columnas `datetime`, `has_exact_time` y opcionalmente `date`.
@@ -264,7 +267,7 @@ def mapear_eventos_a_sesion(
                 effective_channels.append(None)
             else:
                 effective_sessions.append(fechas_ord[idx])
-                effective_channels.append("general")
+                effective_channels.append("date_only")
             continue
 
         ts_ny = _to_ny_timestamp(raw_dt)
@@ -277,10 +280,10 @@ def mapear_eventos_a_sesion(
         session_d = fechas_ord[idx]
         if idx == 0:
             # Primera sesión del calendario: solo es overnight si fue antes del corte el mismo día
-            channel = "overnight" if ts_ny.date() == session_d else "general"
+            channel = "overnight" if ts_ny.date() == session_d else "intraday"
         else:
             prev_close = close_ts_list[idx - 1]
-            channel = "overnight" if ts_ny > prev_close else "general"
+            channel = "overnight" if ts_ny > prev_close else "intraday"
 
         effective_sessions.append(session_d)
         effective_channels.append(channel)
@@ -482,12 +485,10 @@ def construir_features_sec(
         )
         earnings_keys["sec_8k_is_earnings_today"] = 1
 
-        # Sentimiento sustantivo LLM (llm_target + llm_target_body en ítems sustantivos)
-        is_substantive = df_8k["funnel_stage"].isin(SEC_LLM_FUNNEL_STAGES) & df_8k["linked_item"].isin(
-            SEC_SUBSTANTIVE_ITEMS
-        )
-        df_sub = df_8k.loc[is_substantive].copy()
+        # Todos los registros 8-K de processed/sec/ (evaluados por LLM, sin excluir neutros ni ítems)
+        df_sub = df_8k.loc[df_8k["sentiment_score"].notna()].copy()
         if not df_sub.empty:
+            df_sub["sentiment_score"] = df_sub["sentiment_score"].astype(float)
             # Agrupar primero por accession_number para no sobreponderar filings con múltiples anexos
             per_acc = (
                 df_sub.groupby(["effective_session", "ticker", "accession_number"], as_index=False)
@@ -588,10 +589,17 @@ def construir_features_articulos(
             .rename(columns={"effective_session": "session_date"})
         )
 
-        agg_gen = (
-            df_art.loc[df_art["effective_channel"] == "general"]
+        agg_intra = (
+            df_art.loc[df_art["effective_channel"] == "intraday"]
             .groupby(["effective_session", "ticker"], as_index=False)
-            .agg(news_sent_general_t0=("sentiment_score", "mean"))
+            .agg(news_sent_intraday_prev_t0=("sentiment_score", "mean"))
+            .rename(columns={"effective_session": "session_date"})
+        )
+
+        agg_date_only = (
+            df_art.loc[df_art["effective_channel"] == "date_only"]
+            .groupby(["effective_session", "ticker"], as_index=False)
+            .agg(news_sent_date_only_t0=("sentiment_score", "mean"))
             .rename(columns={"effective_session": "session_date"})
         )
     else:
@@ -599,12 +607,14 @@ def construir_features_articulos(
             columns=["session_date", "ticker", "_daily_sent_mean", "news_sent_max_t0", "news_sent_min_t0", "_news_count"]
         )
         agg_ov = pd.DataFrame(columns=["session_date", "ticker", "news_sent_overnight_t0"])
-        agg_gen = pd.DataFrame(columns=["session_date", "ticker", "news_sent_general_t0"])
+        agg_intra = pd.DataFrame(columns=["session_date", "ticker", "news_sent_intraday_prev_t0"])
+        agg_date_only = pd.DataFrame(columns=["session_date", "ticker", "news_sent_date_only_t0"])
 
     merged = (
         base.merge(agg_all, on=["session_date", "ticker"], how="left")
         .merge(agg_ov, on=["session_date", "ticker"], how="left")
-        .merge(agg_gen, on=["session_date", "ticker"], how="left")
+        .merge(agg_intra, on=["session_date", "ticker"], how="left")
+        .merge(agg_date_only, on=["session_date", "ticker"], how="left")
     )
     merged["_news_count"] = merged["_news_count"].fillna(0.0).astype(float)
 

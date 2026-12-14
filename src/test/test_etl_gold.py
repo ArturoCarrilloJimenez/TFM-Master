@@ -171,7 +171,7 @@ def test_mapear_eventos_a_sesion_reglas_temporales_y_finde():
     assert mapped_930.loc["pre", "effective_channel"] == "overnight"
 
     assert mapped_930.loc["intra_fri", "effective_session"] == date(2023, 1, 9)
-    assert mapped_930.loc["intra_fri", "effective_channel"] == "general"
+    assert mapped_930.loc["intra_fri", "effective_channel"] == "intraday"
 
     assert mapped_930.loc["ah_fri", "effective_session"] == date(2023, 1, 9)
     assert mapped_930.loc["ah_fri", "effective_channel"] == "overnight"
@@ -180,7 +180,7 @@ def test_mapear_eventos_a_sesion_reglas_temporales_y_finde():
     assert mapped_930.loc["sat_noon", "effective_channel"] == "overnight"
 
     assert mapped_930.loc["date_only_mon", "effective_session"] == date(2023, 1, 10)
-    assert mapped_930.loc["date_only_mon", "effective_channel"] == "general"
+    assert mapped_930.loc["date_only_mon", "effective_channel"] == "date_only"
 
     assert mapped_930.loc["holiday", "effective_session"] == date(2023, 1, 12)
     assert mapped_930.loc["holiday", "effective_channel"] == "overnight"
@@ -188,10 +188,10 @@ def test_mapear_eventos_a_sesion_reglas_temporales_y_finde():
     assert mapped_930.loc["late_pre", "effective_session"] == date(2023, 1, 9)
     assert mapped_930.loc["late_pre", "effective_channel"] == "overnight"
 
-    # Con cutoff_time="09:00", las 09:15 pasan a la sesión siguiente (martes, canal general)
+    # Con cutoff_time="09:00", las 09:15 pasan a la sesión siguiente (martes, canal intraday)
     mapped_900 = mapear_eventos_a_sesion(eventos, nyse_dates=nyse_dates, cutoff_time="09:00").set_index("id")
     assert mapped_900.loc["late_pre", "effective_session"] == date(2023, 1, 10)
-    assert mapped_900.loc["late_pre", "effective_channel"] == "general"
+    assert mapped_900.loc["late_pre", "effective_channel"] == "intraday"
 
 
 def test_anti_leakage_mutacion_sesion_t_no_altera_features_t():
@@ -287,19 +287,19 @@ def test_sec_agrupacion_contadores_y_ema_articulos():
             "date": str(d1),
             "has_exact_time": True,
         },
-        # Item 5.02 en d2 -> excluido del sentimiento sustantivo
+        # Item 5.02 en d2 -> ahora SÍ incluido en Gold (sin exclusión de ítems SEC)
         {
             "accession_number": "ACC-3",
             "ticker": "JPM",
             "funnel_stage": "llm_target",
             "linked_item": "Item 5.02",
             "resolved_8k_items": "Item 5.02",
-            "sentiment_score": -0.9,
+            "sentiment_score": -0.3,
             "datetime": pd.Timestamp(f"{d2} 08:00:00", tz="America/New_York"),
             "date": str(d2),
             "has_exact_time": True,
         },
-        # Filing en d3 con linked_item=Item 9.01 pero resolved_8k_items contiene 2.02 -> activa earnings flag
+        # Filing en d3 con linked_item=Item 9.01 (neutro evaluado por LLM) y resolved_8k_items contiene 2.02
         {
             "accession_number": "ACC-4",
             "ticker": "JPM",
@@ -330,12 +330,26 @@ def test_sec_agrupacion_contadores_y_ema_articulos():
         },
     ]
 
-    # Una noticia positiva en d1 premarket, luego días silenciosos d2, d3, d4 -> EMA debe decaer hacia 0
+    # 3 canales de noticias: overnight en d1, date_only en d1 (impacta d2), intraday en d1 (impacta d2)
     articulos = [
         {
             "ticker": "JPM",
             "sentiment_score": 0.8,
             "datetime": pd.Timestamp(f"{d1} 08:00:00", tz="America/New_York"),
+            "date": str(d1),
+            "has_exact_time": True,
+        },
+        {
+            "ticker": "JPM",
+            "sentiment_score": 0.5,
+            "datetime": pd.Timestamp(f"{d1} 00:00:00", tz="America/New_York"),
+            "date": str(d1),
+            "has_exact_time": False,
+        },
+        {
+            "ticker": "JPM",
+            "sentiment_score": -0.4,
+            "datetime": pd.Timestamp(f"{d1} 12:30:00", tz="America/New_York"),
             "date": str(d1),
             "has_exact_time": True,
         },
@@ -357,20 +371,25 @@ def test_sec_agrupacion_contadores_y_ema_articulos():
     assert by_date[d1]["sec_8k_has_overnight_t0"] == 1
     assert by_date[d1]["days_since_last_8k_llm"] == 0
     assert math.isclose(by_date[d1]["news_sent_overnight_t0"], 0.8, abs_tol=1e-9)
-    assert by_date[d1]["news_sent_general_t0"] is None
+    assert by_date[d1]["news_sent_intraday_prev_t0"] is None
+    assert by_date[d1]["news_sent_date_only_t0"] is None
     assert by_date[d1]["news_rel_vol_20d"] > 0.0
 
-    # d2: Item 5.02 ignorado; prev_1_3d hereda 0.2 de d1; 10-Q a 0; EMA > 0
-    assert by_date[d2]["sec_8k_sent_t0"] is None
+    # d2: Item 5.02 (-0.3) incluido en sec_8k_sent_t0; prev_1_3d hereda 0.2 de d1; 10-Q a 0
+    # Y en prensa: intraday (-0.4) y date_only (+0.5) separados limpiamente
+    assert math.isclose(by_date[d2]["sec_8k_sent_t0"], -0.3, abs_tol=1e-9)
     assert math.isclose(by_date[d2]["sec_8k_sent_prev_1_3d"], 0.2, abs_tol=1e-9)
-    assert by_date[d2]["days_since_last_8k_llm"] == 1
+    assert by_date[d2]["days_since_last_8k_llm"] == 0
     assert by_date[d2]["days_since_last_10q"] == 0
+    assert by_date[d2]["news_sent_overnight_t0"] is None
+    assert math.isclose(by_date[d2]["news_sent_intraday_prev_t0"], -0.4, abs_tol=1e-9)
+    assert math.isclose(by_date[d2]["news_sent_date_only_t0"], 0.5, abs_tol=1e-9)
 
-    # d3: resolved_8k_items contiene 2.02 -> earnings=1; 10-K a 0; EMA decae estrictamente
+    # d3: filing neutro (0.0) incluido en sec_8k_sent_t0; earnings=1; 10-K a 0; EMA decae en d4 sin noticias
+    assert math.isclose(by_date[d3]["sec_8k_sent_t0"], 0.0, abs_tol=1e-9)
     assert by_date[d3]["sec_8k_is_earnings_today"] == 1
     assert by_date[d3]["days_since_last_10k"] == 0
     assert by_date[d3]["days_since_last_10q"] == 1
-    assert 0.0 < by_date[d3]["news_sent_decay_3d"] < by_date[d2]["news_sent_decay_3d"]
     assert 0.0 < by_date[d4]["news_sent_decay_3d"] < by_date[d3]["news_sent_decay_3d"]
 
 
@@ -434,8 +453,8 @@ async def test_gold_etl_end_to_end_en_memoria(tmp_path: Path):
 
     assert storage.closed is True
     assert summary["rows"] == 20  # 10 sesiones de 2010 × 2 bancos
-    assert summary["columns"] == len(GOLD_COLUMNS) == 49
-    assert summary["features"] == len(GOLD_FEATURE_COLUMNS) == 46
+    assert summary["columns"] == len(GOLD_COLUMNS) == 50
+    assert summary["features"] == len(GOLD_FEATURE_COLUMNS) == 47
     assert DEFAULT_GOLD_S3_KEY in storage.objects
     assert local_out.exists()
 

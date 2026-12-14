@@ -13,19 +13,17 @@ flowchart TD
     WSD["WebScrapingDistributed (SQS + Workers static_css)"]
     PROC8K["etl_proces_raw_data_8k.py<br/>Segmentación ítems 8-K + anexos EX-*"]
     BRZ["BRONZE raw/sec/ (2010-2023)<br/>8k-2010-2023.parquet (5.424 ítems / 2.903 filings)<br/>8k-exhibits-2010-2023.parquet (5.531 anexos / 2.324 filings)<br/>10k-10q-2010-2023.parquet (336 filings)"]
-    FUN["procesador_exhibits.py + clasificador_estructural.py<br/>Enlace accession_number + Embudo $0 + Rescate sin anexo"]
-    DET["Neutros deterministas ($0): 4.304 filas (76,7%)<br/>4.047 deuda/legal EX-* + 257 carátulas sin anexo"]
-    LLM["etl_sentimientos_sec.py — Claude Haiku 5.5 (sec_v2_rules)<br/>Caché inmutable input_hash (1.307 únicos, ~$0,10 USD Batch)<br/>974 anexos sustantivos + 333 cuerpos 8-K rescatados"]
+    FUN["procesador_exhibits.py + clasificador_estructural.py<br/>Enlace accession_number + Deduplicación EX-99.2 + Rescate sin anexo"]
+    LLM["etl_sentimientos_sec.py — Claude Haiku 5.5 (sec_v2_rules)<br/>100 % evaluado por LLM sin asumir neutralidad (5.611 únicos, ~$0,43 USD Batch)<br/>974 anexos sustantivos + 333 cuerpos + 4.047 deuda/legal + 257 cuerpos cortos"]
     SLV["SILVER processed/sec/<br/>8k-exhibits-sentiment-2010-2023.parquet (5.611 x 27, 0 nulos)<br/>10k-10q-2010-2023.parquet (336 x 13, 0 nulos, coste $0)<br/>Cobertura 2.908/2.908 8-K + 336/336 10-K/10-Q | 100% has_exact_time=True"]
-    GLD["GOLD gold/ (Fase 3)<br/>merge_asof Point-in-Time (NY ET) + agregación por sesión/item + flags 10-K/10-Q"]
+    GLD["GOLD gold/ (Fase 3)<br/>Alineación Point-in-Time (NY ET) + agregación por accession_number + flags 10-K/10-Q"]
 
     EDGAR --> DISC --> WSD --> PROC8K --> BRZ --> FUN
     BRZ -->|10-K/10-Q coste $0| SLV
-    FUN -->|Coste $0| DET --> SLV
-    FUN -->|1.307 sustantivos| LLM --> SLV --> GLD
+    FUN -->|5.611 no duplicados| LLM --> SLV --> GLD
 ```
 
-> **Embudo determinista `$0`, rescate total y *Compliance-by-Design*:** El 76,7 % de los registros (`4.304 / 5.611`: anexos rutinarios de emisión de deuda/legal como `EX-4`/`EX-5`/`EX-8` y carátulas procedimentales `announcement_only`) se resuelven a neutro de forma determinista sin gastar API. Solo los `1.307` documentos económicamente sustantivos (`974` anexos `EX-99.1`/`EX-10.*`/`EX-2.*` + `333` cuerpos 8-K sin anexo rescatados por `clasificar_item_8k`) pasan por `claude-haiku-5-5` (`~$0,10 USD` en Batch API). Silver elimina el texto crudo extenso (`content`) reduciendo el dataset a **247 KB** y cubriendo los **2.908 Form 8-K únicos** descubiertos.
+> **Evaluación LLM 100 % sin asunción heurística de neutralidad:** Siguiendo la recomendación de tutoría, los **`5.611`** registros no duplicados (dejando fuera únicamente `497` anexos secundarios `EX-99.2+` y `13` vacíos/error) se evalúan íntegramente con `claude-haiku-5-5` (Batch API, reciclando el caché `input_hash`). La evaluación empírica confirmó que el **`99,14 %`** (`4.267 / 4.304`) de los anexos legales/deuda y carátulas son efectivamente neutros, rescatando **`37`** registros con polaridad real (`31` positivos y `6` negativos). Silver elimina el texto crudo extenso (`content`) y cubre los **2.908 Form 8-K únicos** descubiertos.
 
 ### Comandos de ejecución
 ```powershell
@@ -54,7 +52,7 @@ $env:PYTHONPATH="src"; uv run python -m sec.etl_sentimientos_sec --realtime
 
 * **Granularidad:** 1 fila por unidad evaluable de Form 8-K (anexo `EX-*` o cuerpo consolidado `PRIMARY_8K` rescatado cuando el filing carece de anexos útiles): **`5.611` filas** (`record_id` único: `5.611 / 5.611`) cubriendo **`2.908` `accession_number` únicos**, con **`0` nulos** en las **`27` columnas**.
 * **Cobertura temporal:** `2010-01-07` → `2023-12-19` (zona horaria oficial `America/New_York`, **100 %** con reloj oficial SEC al segundo).
-* **Distribución de polaridad final:** `5.055` neutros (`0`, incluye `4.304` deterministas `$0`), `325` positivos (`+1`) y `231` negativos (`-1`).
+* **Distribución de polaridad final (100 % LLM):** `5.018` neutros (`0`), `356` positivos (`+1`) y `237` negativos (`-1`).
 
 ### A. Identificadores regulatorios y entidad (5 columnas)
 
