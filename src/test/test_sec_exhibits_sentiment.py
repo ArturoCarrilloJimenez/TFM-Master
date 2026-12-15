@@ -163,7 +163,16 @@ async def test_etl_sec_dry_run_y_realtime_mocked(tmp_path: Path):
                                     "p_neg": 0.02,
                                     "p_neu": 0.08,
                                     "motivo": "Ampliación de recompra de acciones +$2.5B",
-                                }
+                                },
+                                {
+                                    "idx": 1,
+                                    "label": 0,
+                                    "sentiment_score": 0.0,
+                                    "p_pos": 0.05,
+                                    "p_neg": 0.05,
+                                    "p_neu": 0.90,
+                                    "motivo": "Emisión rutinaria de deuda medium-term notes",
+                                },
                             ]
                         }
                     ),
@@ -182,8 +191,8 @@ async def test_etl_sec_dry_run_y_realtime_mocked(tmp_path: Path):
     ):
         res_dry = await ejecutar_sentimiento_sec(engine=eng, dry_run=True, paths=paths)
         assert res_dry["status"] == "prepared"
-        assert res_dry["llm_target"] == 1
-        assert res_dry["deterministic_neutral"] == 1
+        assert res_dry["llm_target"] == 2
+        assert res_dry["deterministic_neutral"] == 0
 
     saved_payloads: list[tuple[str, list[dict]]] = []
 
@@ -200,8 +209,8 @@ async def test_etl_sec_dry_run_y_realtime_mocked(tmp_path: Path):
     ):
         res_rt = await ejecutar_sentimiento_sec(engine=eng, realtime=True, paths=paths)
         assert res_rt["status"] == "completed"
-        assert res_rt["llm_scored"] == 1
-        assert res_rt["deterministic_neutral"] == 1
+        assert res_rt["llm_scored"] == 2
+        assert res_rt["deterministic_neutral"] == 0
         out_rows = saved_payloads[0][1]
         assert len(out_rows) == 2
         by_ext = {r["exhibit_type"]: r for r in out_rows}

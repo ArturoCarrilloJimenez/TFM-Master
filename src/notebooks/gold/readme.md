@@ -20,7 +20,7 @@ Este documento centraliza el análisis empírico realizado sobre nuestras capas 
   * **SEC y Artículos:** `premarket` (antes de `09:30 AM ET`) $\rightarrow$ impacta hoy (`t+0`); `intraday`, `afterhours` y **`date_only`** (sin hora exacta) $\rightarrow$ pasan estrictamente al **siguiente día hábil NYSE** (`t+1`).
 * **Zero Ticker Leakage:** El modelo debe generalizar entre bancos. Prohibido incluir `ticker`, precios brutos o conteos absolutos de noticias/volumen que delaten el tamaño mediático del banco (`WFC`/`MS`/`GS` tienen ~2× más noticias que `BAC`).
 * **Presupuesto contra sobreajuste:** Debido a la correlación diaria entre los 6 bancos ($\rho \approx 0.75\text{–}0.85$), el tamaño muestral efectivo en cada cola ($q_{0.10}$ y $q_{0.90}$) es de unos **`350–600` días extremos independientes**. Por ello fijamos:
-  * **Candidatas en Capa Gold:** `~40–50` variables limpias y ortogonales (`46` definitivas).
+  * **Candidatas en Capa Gold:** `~40–50` variables limpias y ortogonales (`47` definitivas, incluyendo `news_sent_date_only_t0` exclusiva de entrenamiento).
   * **Modelo final (tras Boruta congelado en *train* inicial `2010–2018`):** `15–25` variables fijas para evaluar `2019–2023` sin *selection leakage*, con validación **Walk-Forward**, árboles poco profundos (`max_depth = 3–4`, `min_child_samples = 30–50`) y evaluación estratificada (**Global** vs. **Días con Evento**).
 
 ---
@@ -49,11 +49,11 @@ Este documento centraliza el análisis empírico realizado sobre nuestras capas 
 
 | # | Variable Gold (SEC) | Tipo | Definición (en sesiones hábiles NYSE) | Rol en $[y_{0.10}, y_{0.90}]$ |
 | :---: | :--- | :---: | :--- | :--- |
-| 1 | **`sec_8k_sent_t0`** | `float` | Sentimiento medio hoy de ítems sustantivos LLM (`funnel_stage` en `llm_target` y `llm_target_body`; `linked_item` en `{2.02, 8.01, 7.01, 1.01, 2.01, 2.05, 2.06}`, agrupado primero por `accession_number`); `NaN` si no hay. | Sesgo direccional inmediato (`+77 / +66 bps`). |
-| 2 | **`sec_8k_sent_prev_1_3d`** | `float` | Media de 8-K sustantivos presentes estrictamente en `[t-3..t-1]` (sin pisar `t0`, ignorando `NaN`; `NaN` si vacío). | Inercia/normalización reciente (`+26 bps` en `t+1` de `2.02`) sin solapamiento. |
+| 1 | **`sec_8k_sent_t0`** | `float` | Sentimiento medio hoy de **todos los registros `8-K` evaluados por LLM en `processed/sec/`** (`5.611` registros sin asumir neutralidad determinista ni excluir ítems, dejando fuera solo anexos duplicados `EX-99.2` y vacíos; agrupado primero por `accession_number`); `NaN` si no hay. | Sesgo direccional inmediato (`+77 / +66 bps`) y distinción limpia entre `0.0` (filing neutro) y `NaN` (sin filing). |
+| 2 | **`sec_8k_sent_prev_1_3d`** | `float` | Media de `sec_8k_sent_t0` estrictamente en `[t-3..t-1]` (sin pisar `t0`, ignorando `NaN`; `NaN` si vacío). | Inercia/normalización reciente (`+26 bps` en `t+1` de `2.02`) sin solapamiento. |
 | 3 | **`sec_8k_is_earnings_today`** | `0/1` | `1` en `t+0` si `resolved_8k_items` contiene `2.02` (o `linked_item == "Item 2.02"`, *Results of Operations*, `n=364`). | Ensancha el túnel (`1.81×` vol, `2.48×` gap). |
-| 4 | **`sec_8k_has_overnight_t0`** | `0/1` | `1` si hubo 8-K sustantivo en `afterhours` ayer o `premarket` hoy. | Distingue si el 8-K salió con bolsa cerrada (golpea directo al `overnight_gap`). |
-| 5 | **`days_since_last_8k_llm`** | `int` | Sesiones NYSE desde el último 8-K relevante evaluado por LLM (capado a `65`). | Informa al árbol la frescura exacta del último evento 8-K. |
+| 4 | **`sec_8k_has_overnight_t0`** | `0/1` | `1` si hubo `8-K` en canal `overnight` (`afterhours` ayer, fin de semana/festivo o `premarket` hoy). | Distingue si el 8-K salió con bolsa cerrada (golpea directo al `overnight_gap`). |
+| 5 | **`days_since_last_8k_llm`** | `int` | Sesiones NYSE desde el último `8-K` evaluado por LLM (capado a `65`). | Informa al árbol la frescura exacta del último evento 8-K. |
 | 6 | **`days_since_last_10q`** | `int` | Sesiones NYSE desde el último Form 10-Q (capado a `10`). | Delega al árbol el corte de digestión (`t+0..t+2`) sin memorizar meses. |
 | 7 | **`days_since_last_10k`** | `int` | Sesiones NYSE desde el último Form 10-K (capado a `15`). | Captura el pico `t+1..t+3` (`1.20×`) sin actuar como calendario anual de marzo. |
 
@@ -99,16 +99,19 @@ Una decisión crítica del diseño es **NO degradar todas las noticias a `date_o
 * **Volumen de noticias por sesión NYSE (no por días naturales):** Se comprobó empíricamente que un lunes acumula una media de **`1,364` noticias/sesión** frente a **`1,264`** en martes–viernes (solo `+7,9 %`, porque en fin de semana se publica mucha menos prensa). Dividir entre `days_since_prev_session` (`3`) hundiría artificialmente todos los lunes a `0,455`; por ello `news_rel_vol_20d` se calcula estrictamente por **sesiones NYSE** y el efecto fin de semana lo aporta `days_since_prev_session`.
 * **Por qué se descarta `days_since_last_news`:** Al crecer la densidad del histórico (`977` noticias en 2010 vs. `3.234` en 2023), un contador de días silenciosos permitiría al árbol memorizar la época en vez de señales de mercado. La ausencia de noticias hoy ya queda cubierta de forma limpia con `NaN` en sentimiento y `0.0` en `news_rel_vol_20d`.
 
-### 3.4 Variables Definitivas de Artículos para la Capa Gold (`6` columnas + `days_since_prev_session`)
+### 3.4 Variables Definitivas de Artículos para la Capa Gold (`7` columnas + `days_since_prev_session`)
+
+> **Separación en 3 canales puros (Train vs. Producción YFinance/Benzinga):** En vez de mezclar `intraday` ayer (`-18,9 bps`, reversión) con `date_only` ayer (`+22,1 bps`) —que se cancelaban mutuamente—, los separamos en **`news_sent_intraday_prev_t0`** (disponible en producción con YFinance/Benzinga) y **`news_sent_date_only_t0`** (**exclusiva de entrenamiento**; en producción irá como `NaN` nativo o se excluirá del modelo productivo sin contaminar el resto de canales).
 
 | # | Variable Gold (Artículos) | Tipo | Definición exacta (*Zero Data & Ticker Leakage*) | Rol en $[y_{0.10}, y_{0.90}]$ |
 | :---: | :--- | :---: | :--- | :--- |
-| 1 | **`news_sent_overnight_t0`** | `float` | Sentimiento medio **fresco** (`premarket` hoy + `afterhours` ayer + todo fin de semana/festivo cerrado); `NaN` si no hay. | Impulso puro sin descontar (`+196 bps` / `+31 bps`). |
-| 2 | **`news_sent_general_t0`** | `float` | Sentimiento medio de **`date_only` ayer + `intraday` ayer** (desplazado al día hábil siguiente); `NaN` si no hay. | Separa reversión post-`intraday` (`-18,9 bps`) y da cobertura en `2021–2022`. |
-| 3 | **`news_sent_decay_3d`** | `float` | EMA / *Sentiment Decay* (`halflife = 3` sesiones hábiles NYSE) sobre sesiones **previas (`<= t-1`, con `shift(1)`)**. | Captura el arrastre de los últimos 3 días sin solaparse ni mezclar el `overnight` fresco de `t0`. |
-| 4 | **`news_sent_max_t0`** | `float` | Máximo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico alcista más fuerte para $q_{0.90}$. |
-| 5 | **`news_sent_min_t0`** | `float` | Mínimo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico bajista más fuerte para $q_{0.10}$ (y `max - min` = tensión). |
-| 6 | **`news_rel_vol_20d`** | `float` | `count_t0 / (count.shift(1).rolling(20, min_periods=1).mean() + 1.0)` sobre **sesiones NYSE** (`0.0` si no hay noticias). | Anomalía de volumen normalizada por banco (**cero *ticker leakage***; `1.18×` vol). |
+| 1 | **`news_sent_overnight_t0`** | `float` | Sentimiento medio **fresco** (`premarket` hoy + `afterhours` ayer + todo fin de semana/festivo cerrado); `NaN` si no hay. *(Train + Producción)*. | Impulso puro sin descontar (`+196 bps` / `+31 bps`). |
+| 2 | **`news_sent_intraday_prev_t0`** | `float` | Sentimiento medio de noticias con hora exacta publicadas durante la sesión regular anterior (`<= 16:00 ET`); `NaN` si no hay. *(Train + Producción)*. | Captura la reversión limpia post-`intraday` (`-18,9 bps`). |
+| 3 | **`news_sent_date_only_t0`** | `float` | Sentimiento medio de noticias históricas sin hora exacta (`has_exact_time == False`) desplazadas a la sesión NYSE siguiente; `NaN` si no hay. *(**Solo entrenamiento**)*. | Aporta señal histórica (`+22,1 bps`, clave en `2021–2022`) sin contaminar los canales productivos. |
+| 4 | **`news_sent_decay_3d`** | `float` | EMA / *Sentiment Decay* (`halflife = 3` sesiones hábiles NYSE) sobre sesiones **previas (`<= t-1`, con `shift(1)`)**. | Captura el arrastre de los últimos 3 días sin solaparse ni mezclar el `overnight` fresco de `t0`. |
+| 5 | **`news_sent_max_t0`** | `float` | Máximo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico alcista más fuerte para $q_{0.90}$. |
+| 6 | **`news_sent_min_t0`** | `float` | Mínimo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si no hay noticias. | Captura el pico bajista más fuerte para $q_{0.10}$ (y `max - min` = tensión). |
+| 7 | **`news_rel_vol_20d`** | `float` | `count_t0 / (count.shift(1).rolling(20, min_periods=1).mean() + 1.0)` sobre **sesiones NYSE** (`0.0` si no hay noticias). | Anomalía de volumen normalizada por banco (**cero *ticker leakage***; `1.18×` vol). |
 
 ### 3.5 Reglas Técnicas de Implementación (Calidad y Compatibilidad)
 
@@ -232,16 +235,16 @@ Además de los 4 índices ya presentes en `processed/yfinance/macro_2009_2023.pa
 
 ---
 
-## 6. Resumen Global de la Capa Gold (`46` Candidatas + `1` Target)
+## 6. Resumen Global de la Capa Gold (`47` Candidatas + `1` Target)
 
 | Bloque | Nº Variables | Alineación Temporal | Papel Principal |
 | :--- | :---: | :--- | :--- |
-| **1. SEC EDGAR (`8-K`, `10-Q`, `10-K`)** | `7` | `premarket` $\rightarrow$ `t+0`; resto $\rightarrow$ `t+1` | Choque regulatorio *overnight*, resultados `Item 2.02` y ciclos periódicos |
-| **2. Artículos de Prensa (`Claude`)** | `6` | `premarket` $\rightarrow$ `t+0`; resto + `date_only` $\rightarrow$ `t+1` | Sentimiento fresco *overnight*, reversión y anomalía de volumen (por sesiones) |
+| **1. SEC EDGAR (`8-K`, `10-Q`, `10-K`)** | `7` | `premarket` $\rightarrow$ `t+0`; resto $\rightarrow$ `t+1` | Choque regulatorio *overnight* (todos los `8-K` LLM sin excluir neutros), resultados `Item 2.02` y ciclos periódicos |
+| **2. Artículos de Prensa (`Claude`)** | `7` | `premarket` $\rightarrow$ `t+0`; `intraday` y `date_only` (*train-only*) $\rightarrow$ `t+1` | Sentimiento fresco *overnight*, reversión `intraday`, señal histórica `date_only` (*train-only*) y anomalía de volumen |
 | **3. Cotizaciones (`stocks`)** | `17` | Estricto `shift(1)` (cierre `t-1`) | Volatilidad HAR-RV / Garman-Klass / `overnight_vol_20d`, rangos, Amihud y liquidez |
 | **4. Calendario NYSE** | `3` | Sin `shift(1)` (conocido antes de abrir) | Fines de semana/puentes, cierres de trimestre y fechas ex-dividendo |
 | **5. Macro, Crédito, Banca (`KRE`) y CPI/FOMC** | `13` | `shift(1)` (y sin `shift` en flags CPI/FOMC) | `^VIX`, estrés bonos (`TLT`), crédito (`HYG−LQD`), `KRE`, SPX, Beta 60d y CPI/FOMC |
-| **TOTAL CANDIDATAS GOLD** | **`46`** | **Zero Data & Ticker Leakage** | **Pasa por Boruta (congelado en `2010–2018`) $\rightarrow$ `15–25` variables finales** |
+| **TOTAL CANDIDATAS GOLD** | **`47`** | **Zero Data & Ticker Leakage** | **Pasa por Boruta (congelado en `2010–2018`) $\rightarrow$ `15–25` variables finales** |
 | **Target ($y_t$)** | **`1`** | Apertura `09:30 AM ET` (sin `shift`) | `target_overnight_gap` ($\ln(\text{adj\_open}_t / \text{adj\_close}_{t-1})$) $\rightarrow$ cuantiles $[y_{0.10}, y_{0.90}]$ |
 
 > **Nota sobre estructura temporal del VIX (`^VIX / ^VIX3M`):** Para estrategias de medio/largo plazo el cociente a 3 meses (*contango* vs. *backwardation*) sería muy informativo, pero para nuestro horizonte inmediato de apertura diaria mantenemos `vix_close_t1` + `vix_ratio_20d` por mayor simplicidad y enfoque de corto plazo.

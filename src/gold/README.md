@@ -1,6 +1,6 @@
 # Módulo Gold (`src/gold/`)
 
-Orquestador de la **Capa Gold** del TFM (`gold/market_sentiment_2010_2023.parquet`). Unifica las 5 tablas Silver desde Cloudflare R2 en una única matriz tabular lista para modelado cuantílico (`21.132` filas × `49` columnas: `2` claves + `1` target + `46` features candidatas).
+Orquestador de la **Capa Gold** del TFM (`gold/market_sentiment_2010_2023.parquet`). Unifica las 5 tablas Silver desde Cloudflare R2 en una única matriz tabular lista para modelado cuantílico (`21.132` filas × `50` columnas: `2` claves + `1` target + `47` features candidatas, incluyendo `news_sent_date_only_t0` exclusiva de entrenamiento).
 
 ## Fuentes Silver consumidas (R2)
 
