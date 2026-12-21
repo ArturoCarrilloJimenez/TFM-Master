@@ -443,7 +443,10 @@ def _construir_features_calendario_fomc(
 
     # Mapear cada fecha FOMC dentro del rango de sesiones a su índice NYSE exacto (o siguiente hábil)
     fomc_idx_and_date: list[tuple[int, date]] = []
+    first_session = session_dates[0] if session_dates else None
     for fd in fechas_fomc:
+        if first_session is not None and fd < first_session:
+            continue
         pos = bisect_left(session_dates, fd)
         if pos < n_sessions:
             fomc_idx_and_date.append((pos, fd))

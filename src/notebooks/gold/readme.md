@@ -8,6 +8,7 @@ Este documento centraliza el análisis empírico realizado sobre nuestras capas 
 > * **SEC EDGAR (`8-K`, `10-Q`, `10-K`):** base oficial del regulador bursátil de EE.UU. El **`8-K`** es un aviso urgente de hechos relevantes (resultados, multas, M&A); el **`10-Q`** es el informe financiero trimestral; el **`10-K`** es el informe anual auditado completo.
 > * **Spread direccional (`Positivo − Negativo`):** diferencia media de retorno bursátil entre sesiones precedidas por noticias positivas frente a noticias negativas (mide si el sentimiento separa de verdad subidas de bajadas).
 > * **`^VIX` (*Índice del Miedo*):** índice calculado en el mercado de opciones del S&P 500 que refleja la volatilidad esperada por los inversores institucionales para los próximos 30 días.
+> * **SEP / *Dot Plot* (reuniones FOMC trimestrales):** de las 8 reuniones anuales de la Reserva Federal (Fed), 4 (marzo, junio, septiembre y diciembre, marcadas con más de un año de antelación en su calendario oficial) publican además el *Summary of Economic Projections* (**SEP**), cuyo gráfico de puntos (***Dot Plot***) muestra dónde proyecta cada miembro de la Fed que estarán los tipos de interés en los próximos 2–3 años. Mientras una reunión ordinaria solo dice qué hace la Fed *hoy*, una reunión con *Dot Plot* actualiza toda la hoja de ruta futura de tipos, sacudiendo bonos y expectativas bancarias.
 
 ---
 

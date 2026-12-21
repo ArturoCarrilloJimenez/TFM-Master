@@ -464,6 +464,19 @@ def test_cpi_core_accel_z_t0_causal_y_nan_fuera_de_anuncio():
     assert not pd.isna(serie.iloc[1]) and serie.iloc[1] > 1.0  # Día de aceleración -> z-score positivo alto
     assert pd.isna(serie.iloc[2])  # Día posterior sin IPC -> NaN
 
+    # Casos borde: alfred vacío o sin serie CPILFENS -> todo NaN
+    assert _construir_cpi_core_accel_z(session_dates, alfred_rows=None).isna().all()
+    assert _construir_cpi_core_accel_z(session_dates, alfred_rows=[{"series_id": "OTHER"}]).isna().all()
+
+    # Caso borde FOMC: fechas sin FOMC posterior en la lista (fallback cap=5)
+    df_no_future = _construir_features_calendario_fomc(
+        [date(2025, 1, 2), date(2025, 1, 3)],
+        fomc_dates=[date(2024, 12, 18), date(2025, 1, 29)],
+        cap_days=CAP_DAYS_FOMC,
+    )
+    assert df_no_future["days_to_next_fomc"].tolist() == [5, 5]
+    assert df_no_future["days_since_last_fomc"].tolist() == [5, 5]
+
 
 def test_macro_desactualizado_lanza_error_claro():
     """Falla explícitamente si Silver Macro no incluye los ETFs y el calendario del PR #49."""
