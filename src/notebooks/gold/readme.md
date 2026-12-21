@@ -277,4 +277,74 @@ Además de los 4 índices ya presentes en `processed/yfinance/macro_2009_2023.pa
 
 ---
 
+## 8. Ampliación Propuesta: Bloque Macro BLS y Calendario Continuo *(Pendiente de Integración en ETL)*
+
+> **Estado:** Apartado informativo de diseño para consolidar conjuntamente con la investigación en paralelo del equipo (**PIB, Índice de Consumo, Elecciones EE.UU. y calendario CPI/FOMC**) antes de modificar `src/gold/etl_gold.py`. El presupuesto pasa de `47` a **`50` candidatas** (dentro del límite anti-sobreajuste `40–50` previo a Boruta).
+
+### 8.1 Origen de los Datos: Qué es el BLS y de Dónde se Descargan
+
+* **¿Qué es el BLS?** El **U.S. Bureau of Labor Statistics** (*Oficina de Estadísticas Laborales*, `bls.gov`) es el organismo oficial del gobierno de EE.UU. equivalente al INE en España. Publica los dos grandes termómetros que dicta el mandato dual de la Reserva Federal (y que mueven a diario a los 6 bancos): **inflación** (*Consumer Price Index*) y **empleo** (*Employment Situation*).
+* **¿De dónde se descargan los valores mensuales? (sin scraping, API REST oficial gratuita):**
+  * **Opción A — BLS Public Data API v2:** endpoint `POST https://api.bls.gov/publicAPI/v2/timeseries/data/` (gratuita con `registrationkey`; admite hasta `50` series y `20` años por petición → **1 sola llamada HTTP** descarga `2009–2023` completo, usando `2009` como *warm-up*).
+  * **Limitación importante de la API del BLS:** devuelve el dato mensual (`year`, `period = M01..M12`) ya **revisado**, pero **no** incluye el día exacto en que se hizo público ni el valor original sin revisar.
+* **¿De dónde salen las fechas exactas de publicación (`release_date`, `08:30 AM ET`) para *Zero Data Leakage*?**
+  * **Calendario oficial del BLS (`bls.gov/schedule/news_release/`):** publica con un año de antelación el calendario exacto de publicación del **CPI** (`cpi.htm`) y del **Employment Situation / NFP** (`empsit.htm`), siempre a las **`08:30 AM ET`** (1 hora antes de abrir el NYSE a las `09:30 AM ET`).
+  * **ALFRED / FRED (Reserva Federal de St. Louis, `api.stlouisfed.org`, gratuita):** republica exactamente las mismas series oficiales del BLS guardando el **`realtime_start`** (fecha real en la que salió cada dato) y el **valor *vintage* original sin revisiones retroactivas** — ideal para garantizar *Point-in-Time* exacto en el backtesting `2010–2023`, mientras la API del BLS (o FRED) cubre producción diaria.
+
+### 8.2 Las 3 Nuevas Variables Propuestas para la Capa Gold
+
+Para no diluir la predicción diaria de `target_overnight_gap` (`16:00 ET` $\rightarrow$ `09:30 AM ET`) ni memorizar años concretos en *Walk-Forward*, se descartan los niveles crudos mensuales del BLS y se proponen únicamente **3 variables estacionarias** (cuyos valores se repiten en rangos comparables a lo largo de todo `2010–2023`):
+
+1. **`days_to_nfp` — Proximidad al informe de Nóminas No Agrícolas (NFP)**
+   * **Qué es el NFP:** *Nonfarm Payrolls* mide la creación o destrucción neta mensual de empleo en EE.UU. (excluyendo agricultura; cubre ~80 % de la economía) y se publica el **primer viernes de cada mes a las `08:30 AM ET`** junto a la tasa de paro y salarios.
+   * **De dónde viene:** Calendario oficial del informe *Employment Situation* del BLS (`bls.gov/schedule/news_release/empsit.htm`). Sin `shift(1)` porque las fechas son públicas con meses de antelación.
+   * **Cómo se calcula:** distancia en sesiones hábiles NYSE hasta la publicación más cercana (`0` = día del NFP, `-5..-1` = semana previa, `+1..+5` = semana posterior; **`NaN` fuera de `[-5, +5]`**).
+   * **Qué aporta:** captura la compresión previa en `t-1` (**`59,1 bps` / `0.76×`**, túnel `1,76 %`) y el choque inmediato en apertura `t=0` (**`92,8 bps` / `1.20×`**, túnel `2,72 %`) y `t+1` (**`94,5 bps` / `1.22×`**).
+
+2. **`core_cpi_yoy_diff_3m` — Aceleración trimestral de la inflación subyacente**
+   * **Qué mide:** si la inflación subyacente de EE.UU. (**Core CPI-U**, que excluye alimentos y energía por su volatilidad estacional) está **acelerando (`> 0`)** o **frenando (`< 0`)** respecto a hace 3 meses.
+   * **De dónde viene:** Serie oficial BLS **`CUSR0000SA0L1E`** (*Seasonally Adjusted*, equivalente en FRED/ALFRED: **`CPILFESL`**), cruzada al panel diario exclusivamente por su **`release_date`** (`08:30 AM ET`) mediante `merge_asof(direction="backward")`.
+   * **Cómo se calcula (paso a paso):**
+     1. A partir del índice mensual (`2009–2023`), se calcula la inflación interanual: $\text{CoreCPI\_YoY}_m = (\text{IPC}_m / \text{IPC}_{m-12} - 1) \times 100$.
+     2. Se toma su variación a 3 meses: $\text{core\_cpi\_yoy\_diff\_3m}_m = \text{CoreCPI\_YoY}_m - \text{CoreCPI\_YoY}_{m-3}$.
+   * **Por qué no hace *overfitting*:** el nivel `CoreCPI_YoY` delata el año (`1,5 %` en 2014 vs. `6,5 %` en 2022), mientras que su cambio a 3 meses oscila en torno a `[-0,8 %, +0,8 %]` durante toda la década y le indica al árbol hacia dónde gira la política de tipos de la Fed.
+
+3. **`unemp_sahm_proxy` — Deterioro laboral (Proxy de la Regla de Sahm)**
+   * **Qué mide:** si el mercado laboral de EE.UU. está sano (`~0,0 %`) o entrando en deterioro / inicio de recesión (`≥ +0,3 % / +0,5 %`), señal temprana de morosidad bancaria (*credit loss provisions*).
+   * **De dónde viene:** Serie oficial BLS **`LNS14000000`** (*Unemployment Rate U-3, Seasonally Adjusted*, equivalente en FRED/ALFRED: **`UNRATE`**), publicada junto al NFP (`08:30 AM ET`) y cruzada por su **`release_date`** vía `merge_asof(direction="backward")`.
+   * **Cómo se calcula (paso a paso):**
+     1. Se suaviza la tasa mensual con media móvil de 3 meses: $\text{U3\_ma3}_m = \text{mean}(\text{U3}_{m-2..m})$.
+     2. Se resta su propio mínimo de los últimos 12 meses: $\text{unemp\_sahm\_proxy}_m = \text{U3\_ma3}_m - \min_{12m}(\text{U3\_ma3}) \ge 0$.
+   * **Por qué no hace *overfitting*:** independientemente de si el paro base está en `9 %` (2011) o en `3,5 %` (2019), vale `~0,0` en expansión y solo repunta cuando el empleo se deteriora de verdad; es completamente ortogonal a `core_cpi_yoy_diff_3m` y refuerza la cola bajista $q_{0.10}$.
+   * **Referencia académica:** **Sahm, C. (2019).** *Direct Stimulus Payments to Individuals.* **Brookings Institution / The Hamilton Project**.
+
+| # | Variable Gold (BLS) | Origen (BLS / FRED) | Tipo / Rango | Regla Temporal (*Zero Leakage*) | Papel en $[y_{0.10}, y_{0.90}]$ |
+| :---: | :--- | :--- | :---: | :--- | :--- |
+| 1 | **`days_to_nfp`** | Calendario BLS *Empsit* | `float` `[-5, +5]` / `NaN` | Sin `shift(1)` (calendario público `08:30 ET`) | Compresión `t-1` (`0.76×`) + choque `t=0/+1` (`1.20×–1.22×`). |
+| 2 | **`core_cpi_yoy_diff_3m`** | `CUSR0000SA0L1E` / `CPILFESL` | `float` *(estacionaria)* | `merge_asof` por `release_date` (`08:30 ET`) | Giro de inflación subyacente (presión de tipos Fed). |
+| 3 | **`unemp_sahm_proxy`** | `LNS14000000` / `UNRATE` | `float` ($\ge 0$, *estacionaria*) | `merge_asof` por `release_date` (`08:30 ET`) | Detector suavizado de deterioro laboral / cola $q_{0.10}$. |
+
+### 8.3 Encaje en la Arquitectura Medallion y Separación Modelo vs. Producto
+
+* **Bronze (`raw/bls/` o extensión de `src/mercado/etl_bronze.py`):** descarga y persistencia en Parquet (ZSTD vía `ParquetCompactor` + `S3StorageRepository`) de las series mensuales crudas `2009–2023` junto a sus fechas reales de publicación (`release_date`).
+* **Silver (`processed/yfinance/macro_2009_2023.parquet`):** alineación diaria al calendario NYSE mediante `merge_asof(direction="backward")` sobre `release_date` (respetando `--cutoff-time`: si el cron corre antes de las `08:30 AM ET` rige el dato del mes anterior; si corre a las `08:45–09:15 AM ET` ya entra el dato recién publicado hoy).
+* **Gold (`src/gold/etl_gold.py`):** consume únicamente las **3 columnas estacionarias** anteriores (pendiente de integrar tras consolidar las pruebas del compañero).
+* **Dashboard de Producto (Streamlit):** los niveles oficiales completos del BLS (*Tasa de Paro U-3, CPI General, Core CPI, Nonfarm Payrolls, Average Hourly Earnings*) se leen desde Silver para el **panel de contexto macro del usuario final**, sin sobrecargar el modelo LightGBM con 8–10 series mensuales colineales.
+
+### 8.4 Nota de Coordinación: Migración de Calendario Macro a Continuas `[-5, +5]` (`NaN` fuera de ventana)
+
+En coordinación con las pruebas en curso del equipo sobre **calendario macro (CPI, FOMC), PIB, Índice de Consumo y Elecciones EE.UU.**, la auditoría empírica sobre nuestro propio panel Gold (`N = 21.132`, `2010–2023`, baseline `77,4 bps` / túnel `2,29 %`) respalda **migrar las booleanas de calendario (`is_cpi_day`, `is_fomc_prev_day` y `days_to_nfp`) a variables continuas centradas en `0`**, pero **acotadas a `[-5, +5]` sesiones NYSE y `NaN` fuera de ventana** (descartando `[-15, +15]`):
+
+| Evento (`2010–2023`) | `-15..-6` | `-5..-2` | `t-1` *(día previo)* | `t=0` *(publicación)* | `t+1` | `+6..+15` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **NFP** (`n=167`, 1er viernes `08:30 ET`) | `0.93×` | `0.95×` | **`0.76×`** (`59,1 bps`) | **`1.20×`** (`92,8 bps`) | **`1.22×`** (`94,5 bps`) | `1.03×` |
+| **FOMC** (`n=111`, apertura post-Fed) | `1.03×` | `0.90×` | **`0.82×`** (`63,4 bps`) | **`1.11×`** (`85,7 bps`) | **`1.09×`** (`84,2 bps`) | `0.93×` |
+| **CPI** (`n=168`, IPC `08:30 ET`) | `1.00×` | `1.02×` | `0.99×` (`76,9 bps`) | `1.01×` (`78,5 bps`) | **`1.06×`** (`81,7 bps`) | `0.92×` |
+
+* **Por qué continua en lugar de `0/1`:** permite al árbol capturar tanto la **compresión de volatilidad en `t-1`** (*calma antes de la tormenta*: `0.76×` en NFP y `0.82×` en FOMC, túnel `1,74 %–1,76 %`) como la **expansión en `t=0` y el arrastre en `t+1`**.
+* **Por qué `[-5, +5]` + `NaN` en lugar de `[-15, +15]`:** al ser CPI y NFP mensuales (~21 sesiones hábiles), `[-15, +15]` cubre 31 sesiones (solapando meses entre sí) y en `[-15..-6]` / `[+6..+15]` la volatilidad ya ha regresado al baseline (`~1.00×`). Dejar **`NaN` nativo fuera de `[-5, +5]`** evita que la columna actúe como un reloj del día del mes y aprovecha el manejo nativo de ausentes en LightGBM/XGBoost.
+* **Nota sobre Elecciones EE.UU. (en investigación):** el impacto en `t+1` de presidenciales es extremo (**`208,8 bps` / `2.70×`**, túnel **`5,03 %`**; y **`1.60×` / `3,97 %`** incluyendo *midterms*), pero en el *train* inicial (`2010–2018`) solo existen **`2` elecciones presidenciales** (`12` filas en `t+1`, por debajo de `min_child_samples = 30–50`). Si se incorpora al modelo, conviene agrupar **Presidenciales + *Midterms*** (`7` eventos) en ventana corta `[-3, +5]` (`NaN` fuera) y someterla a Boruta; en caso de ser podada por baja muestra, se mantendrá como **alerta de riesgo de calendario en el dashboard de producto (Streamlit)**.
+
+---
+
 > **Siguiente paso (Modelado):** El catálogo completo de familias de modelos, su funcionamiento y los algoritmos seleccionados para explotar esta Capa Gold se encuentra documentado en [`../modelos/README.md`](../modelos/README.md).
