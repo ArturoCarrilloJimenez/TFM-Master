@@ -20,6 +20,7 @@ import pandas as pd
 from dependencies.dependencies import get_compactor, get_storage_repository
 from infrastructure.compaction.base import BaseDataCompactor
 from infrastructure.storage.base import BaseStorageRepository
+from mercado.alfred_extractor import DEFAULT_ALFRED_S3_KEY
 from mercado.etl_bronze import (
     DEFAULT_CALENDAR_LOCAL_PATH,
     DEFAULT_CALENDAR_S3_KEY,
@@ -32,8 +33,18 @@ logger = Logger("MercadoSilverETL")
 
 DEFAULT_SILVER_STOCKS_S3_KEY: str = "processed/yfinance/stocks_2009_2023.parquet"
 DEFAULT_SILVER_MACRO_S3_KEY: str = "processed/yfinance/macro_2009_2023.parquet"
+DEFAULT_SILVER_ALFRED_S3_KEY: str = "processed/alfred/macro_releases_2008_2023.parquet"
+DEFAULT_SILVER_CALENDAR_S3_KEY: str = "processed/calendar/macro_calendar_us.json"
 DEFAULT_SILVER_STOCKS_LOCAL_PATH: Path = Path("data/silver_stocks_2009_2023.parquet")
 DEFAULT_SILVER_MACRO_LOCAL_PATH: Path = Path("data/silver_macro_2009_2023.parquet")
+DEFAULT_SILVER_ALFRED_LOCAL_PATH: Path = Path("data/silver_alfred_macro_2008_2023.parquet")
+
+SILVER_ALFRED_COLUMNS: tuple[str, ...] = (
+    "series_id",
+    "observation_date",
+    "release_date",
+    "value",
+)
 
 EX_DIVIDEND_PCT_THRESHOLD: float = 1e-3
 
@@ -397,6 +408,59 @@ def transformar_macro_silver(
     return records
 
 
+def transformar_alfred_silver(alfred_rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Valida, deduplica y estandariza series Point-in-Time de ALFRED para Capa Silver (`processed/alfred/`).
+
+    Reglas de Schema Enforcement y Zero Data Leakage:
+    - Columnas obligatorias: `series_id`, `observation_date`, `release_date`, `value`.
+    - Conserva estrictamente la primera publicación (`min(release_date)`) por `(series_id, observation_date)`.
+    - Rechaza fechas inconsistentes (`release_date < observation_date`) o valores no finitos.
+
+    Args:
+        alfred_rows: Registros crudos descompactados desde `raw/alfred/macro_releases_*.parquet`.
+
+    Returns:
+        list[dict[str, Any]]: Registros Silver ordenados por `(series_id, release_date, observation_date)`.
+    """
+    if not alfred_rows:
+        return []
+
+    required = set(SILVER_ALFRED_COLUMNS)
+    por_clave: dict[tuple[str, date], dict[str, Any]] = {}
+
+    for row in alfred_rows:
+        missing = required - set(row.keys())
+        if missing:
+            raise ValueError(f"Columnas obligatorias ausentes en Bronze ALFRED: {sorted(missing)}")
+
+        sid = str(row["series_id"]).strip()
+        if not sid:
+            raise ValueError("series_id vacío detectado en Bronze ALFRED.")
+
+        fval = _to_opt_float(row["value"])
+        if fval is None:
+            raise ValueError(f"Valor nulo o no finito detectado en Bronze ALFRED para {sid}.")
+
+        obs_d = _to_date(row["observation_date"])
+        rel_d = _to_date(row["release_date"])
+        if rel_d < obs_d:
+            raise ValueError(
+                f"Incoherencia temporal en Bronze ALFRED ({sid}): release_date {rel_d} < observation_date {obs_d}."
+            )
+
+        key = (sid, obs_d)
+        prev = por_clave.get(key)
+        if prev is None or rel_d < prev["release_date"]:
+            por_clave[key] = {
+                "series_id": sid,
+                "observation_date": obs_d,
+                "release_date": rel_d,
+                "value": fval,
+            }
+
+    return sorted(por_clave.values(), key=lambda r: (r["series_id"], r["release_date"], r["observation_date"]))
+
+
 class MercadoSilverETL:
     """Orquestador ETL Silver de mercado (bancos + macro atómicos) con Inyección de Dependencias."""
 
@@ -422,7 +486,8 @@ class MercadoSilverETL:
         nombre: str,
     ) -> dict[str, Any]:
         """Compacta en Parquet ZSTD y persiste en disco local (opcional) y Cloudflare R2."""
-        fechas = [r["session_date"] for r in rows]
+        date_col = "session_date" if (rows and "session_date" in rows[0]) else "release_date"
+        fechas = [r[date_col] for r in rows] if rows else []
         summary: dict[str, Any] = {
             "dataset": nombre,
             "rows": len(rows),
@@ -468,14 +533,21 @@ class MercadoSilverETL:
         stocks_bronze_key: str = DEFAULT_STOCKS_S3_KEY,
         macro_bronze_key: str = DEFAULT_MACRO_S3_KEY,
         calendar_bronze_key: str = DEFAULT_CALENDAR_S3_KEY,
+        alfred_bronze_key: str = DEFAULT_ALFRED_S3_KEY,
         stocks_silver_key: str = DEFAULT_SILVER_STOCKS_S3_KEY,
         macro_silver_key: str = DEFAULT_SILVER_MACRO_S3_KEY,
+        alfred_silver_key: str = DEFAULT_SILVER_ALFRED_S3_KEY,
+        calendar_silver_key: str = DEFAULT_SILVER_CALENDAR_S3_KEY,
         stocks_local_path: Path | None = DEFAULT_SILVER_STOCKS_LOCAL_PATH,
         macro_local_path: Path | None = DEFAULT_SILVER_MACRO_LOCAL_PATH,
+        alfred_local_path: Path | None = DEFAULT_SILVER_ALFRED_LOCAL_PATH,
         dry_run: bool = False,
     ) -> dict[str, dict[str, Any]]:
-        """Ejecuta el pipeline Silver completo leyendo Bronze (stocks, macro y calendario) desde R2."""
-        logger.info(f"Leyendo Bronze desde R2: [{stocks_bronze_key}], [{macro_bronze_key}] y [{calendar_bronze_key}]...")
+        """Ejecuta el pipeline Silver completo leyendo Bronze (stocks, macro, calendario y ALFRED) desde R2."""
+        logger.info(
+            f"Leyendo Bronze desde R2: [{stocks_bronze_key}], [{macro_bronze_key}], "
+            f"[{calendar_bronze_key}] y [{alfred_bronze_key}]..."
+        )
         raw_stocks_bytes = await self.storage.get(stocks_bronze_key)
         raw_macro_bytes = await self.storage.get(macro_bronze_key)
         macro_calendar = await self._cargar_calendario_macro(calendar_bronze_key)
@@ -505,7 +577,43 @@ class MercadoSilverETL:
             dry_run=dry_run,
             nombre="silver_macro",
         )
-        return {"stocks": res_stocks, "macro": res_macro}
+
+        # Publicación Silver del calendario macro validado (para que Gold lea exclusivamente desde `processed/`)
+        cal_bytes = json.dumps(macro_calendar, indent=2, ensure_ascii=False).encode("utf-8")
+        res_cal: dict[str, Any] = {
+            "dataset": "silver_calendar",
+            "cpi_count": len(macro_calendar.get("cpi_release_dates", [])),
+            "nfp_count": len(macro_calendar.get("nfp_release_dates", [])),
+            "fomc_count": len(macro_calendar.get("fomc_scheduled_dates", [])),
+            "bytes": len(cal_bytes),
+            "s3_key": calendar_silver_key,
+            "dry_run": dry_run,
+        }
+        if not dry_run:
+            await self.storage.save(calendar_silver_key, cal_bytes)
+            logger.info(f"[silver_calendar] Publicado en R2 [{calendar_silver_key}] ({len(cal_bytes):,} bytes).")
+
+        # Transformación Silver de series Point-in-Time ALFRED (`raw/alfred/` -> `processed/alfred/`)
+        resultados: dict[str, dict[str, Any]] = {
+            "stocks": res_stocks,
+            "macro": res_macro,
+            "calendar": res_cal,
+        }
+        try:
+            raw_alfred_bytes = await self.storage.get(alfred_bronze_key)
+            alfred_bronze = self.compactor.decompact(raw_alfred_bytes)
+            alfred_silver = transformar_alfred_silver(alfred_bronze)
+            resultados["alfred"] = await self._persistir(
+                rows=alfred_silver,
+                s3_key=alfred_silver_key,
+                local_path=alfred_local_path,
+                dry_run=dry_run,
+                nombre="silver_alfred",
+            )
+        except Exception as exc:
+            logger.warning(f"No se encontró [{alfred_bronze_key}] en R2 ({exc}); se omite Silver ALFRED.")
+
+        return resultados
 
 
 async def run_silver_pipeline(
@@ -518,6 +626,7 @@ async def run_silver_pipeline(
         return await etl.ejecutar(
             stocks_local_path=DEFAULT_SILVER_STOCKS_LOCAL_PATH if save_local else None,
             macro_local_path=DEFAULT_SILVER_MACRO_LOCAL_PATH if save_local else None,
+            alfred_local_path=DEFAULT_SILVER_ALFRED_LOCAL_PATH if save_local else None,
             dry_run=dry_run,
         )
     finally:

@@ -1,6 +1,6 @@
 # Módulo de Mercado (`src/mercado/`) — Arquitectura y Diccionario de Variables Silver
 
-Módulo encargado de la ingesta, higienización y estandarización atómica de las cotizaciones bursátiles de los **US Big 6** (`JPM, BAC, WFC, C, GS, MS`), de los **benchmarks y ETFs macroeconómicos** (`^VIX, ^GSPC, ^TNX, ^IRX, HYG, LQD, KRE, TLT`) vía `yfinance` y del **calendario macroeconómico oficial EE.UU.** (`CPI` BLS + `FOMC` programadas de la Reserva Federal).
+Módulo encargado de la ingesta, higienización y estandarización atómica de las cotizaciones bursátiles de los **US Big 6** (`JPM, BAC, WFC, C, GS, MS`), de los **benchmarks y ETFs macroeconómicos** (`^VIX, ^GSPC, ^TNX, ^IRX, HYG, LQD, KRE, TLT`) vía `yfinance`, de las **series macro Point-in-Time de FRED/ALFRED** (`CPIAUCNS`, `CPILFENS`, `GDPC1_QOQ_ANN`, `UNRATE`) y del **calendario macroeconómico oficial EE.UU.** (`CPI`, `NFP` BLS + `FOMC` programadas de la Reserva Federal).
 
 ---
 
@@ -9,15 +9,17 @@ Módulo encargado de la ingesta, higienización y estandarización atómica de l
 ```mermaid
 flowchart TD
     YF["Yahoo Finance (yfinance, auto_adjust=False)"]
-    CAL["Maestro oficial src/shared/macro_calendar_us.json<br/>(CPI BLS + FOMC programadas 2009-2027)"]
-    EXT["yfinance_extractor.py — Extractor puro (panel largo, date32)"]
-    BRZ_ETL["etl_bronze.py — Orquestador Bronze (Parquet ZSTD + JSON)"]
-    BRZ["BRONZE raw/ (2009-01-02 a 2023-12-29)<br/>raw/yfinance/stocks_2009_2023.parquet (22.644 x 8)<br/>raw/yfinance/macro_2009_2023.parquet (30.188 x 8)<br/>raw/calendar/macro_calendar_us.json (227 CPI, 151 FOMC)"]
-    SLV_ETL["etl_silver.py — Schema Enforcement + adj_close + calendario NYSE/Macro"]
-    SLV["SILVER processed/yfinance/ (Atómico, 0 NaN en 2010-2023)<br/>stocks_2009_2023.parquet (22.644 x 21)<br/>macro_2009_2023.parquet (3.774 x 19)"]
-    GLD["GOLD gold/ (Fase 3)<br/>Ventanas móviles + cruces Noticias/SEC + target_overnight_gap"]
+    ALF["FRED / ALFRED Point-in-Time (CPIAUCNS, CPILFENS, GDPC1_QOQ_ANN, UNRATE)"]
+    CAL["Maestro oficial src/shared/macro_calendar_us.json<br/>(CPI + NFP BLS + FOMC programadas 2009-2027)"]
+    EXT["yfinance_extractor.py / alfred_extractor.py"]
+    BRZ_ETL["etl_bronze.py + alfred_extractor.py — Orquestadores Bronze"]
+    BRZ["BRONZE raw/<br/>raw/yfinance/stocks_2009_2023.parquet (22.644 x 8)<br/>raw/yfinance/macro_2009_2023.parquet (30.188 x 8)<br/>raw/alfred/macro_releases_2008_2023.parquet (640 x 4)<br/>raw/calendar/macro_calendar_us.json (227 CPI, 227 NFP, 151 FOMC)"]
+    SLV_ETL["etl_silver.py — Schema Enforcement + adj_close + Silver ALFRED & Calendario"]
+    SLV["SILVER processed/ (Atómico, 0 NaN en 2010-2023)<br/>processed/yfinance/stocks_2009_2023.parquet (22.644 x 21)<br/>processed/yfinance/macro_2009_2023.parquet (3.774 x 19)<br/>processed/alfred/macro_releases_2008_2023.parquet (640 x 4)<br/>processed/calendar/macro_calendar_us.json"]
+    GLD["GOLD gold/ (Fase 3)<br/>gold/market_sentiment_2010_2023.parquet (21.132 x 55 — 52 features + 1 target)"]
 
     YF --> EXT --> BRZ_ETL --> BRZ --> SLV_ETL --> SLV --> GLD
+    ALF --> EXT
     CAL --> BRZ_ETL
 ```
 

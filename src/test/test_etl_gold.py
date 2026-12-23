@@ -13,8 +13,9 @@ from gold.etl_gold import (
     CAP_DAYS_10K,
     CAP_DAYS_10Q,
     CAP_DAYS_FOMC,
-    DEFAULT_ALFRED_S3_KEY,
+    CAP_DAYS_NFP,
     DEFAULT_GOLD_S3_KEY,
+    DEFAULT_SILVER_ALFRED_S3_KEY,
     DEFAULT_SILVER_ARTICULOS_S3_KEY,
     DEFAULT_SILVER_MACRO_S3_KEY,
     DEFAULT_SILVER_SEC_8K_S3_KEY,
@@ -26,6 +27,8 @@ from gold.etl_gold import (
     GoldETL,
     _construir_cpi_core_accel_z,
     _construir_features_calendario_fomc,
+    _construir_features_calendario_nfp,
+    _construir_unemp_sahm_proxy,
     construir_features_macro,
     ensamblar_gold,
     mapear_eventos_a_sesion,
@@ -478,6 +481,55 @@ def test_cpi_core_accel_z_t0_causal_y_nan_fuera_de_anuncio():
     assert df_no_future["days_since_last_fomc"].tolist() == [5, 5]
 
 
+def test_features_calendario_nfp_y_unemp_sahm_proxy_causal():
+    """Verifica contadores acotados NFP (0..5 y 1..5) y Regla de Sahm causal respetando cutoff_time."""
+    fechas = [
+        date(2023, 2, 27), date(2023, 2, 28), date(2023, 3, 1), date(2023, 3, 2),
+        date(2023, 3, 3),  # Día previo? No: NFP real fue 2023-03-10
+        date(2023, 3, 6), date(2023, 3, 7), date(2023, 3, 8), date(2023, 3, 9),
+        date(2023, 3, 10),  # NFP marzo 2023 (08:30 ET)
+        date(2023, 3, 13), date(2023, 3, 14), date(2023, 3, 15),
+    ]
+    df_nfp = _construir_features_calendario_nfp(fechas, nfp_dates=[date(2023, 3, 10)], cap_days=CAP_DAYS_NFP)
+    by_d = {d: df_nfp.iloc[i].to_dict() for i, d in enumerate(fechas)}
+
+    assert by_d[date(2023, 3, 9)] == {"days_to_next_nfp": 1, "days_since_last_nfp": 5}
+    assert by_d[date(2023, 3, 10)] == {"days_to_next_nfp": 0, "days_since_last_nfp": 5}
+    assert by_d[date(2023, 3, 13)] == {"days_to_next_nfp": 5, "days_since_last_nfp": 1}
+    assert by_d[date(2023, 3, 15)] == {"days_to_next_nfp": 5, "days_since_last_nfp": 3}
+
+    # 15 meses de UNRATE: 14 meses estables en 3.5 %, último mes salta a 4.4 % (publicado 2023-03-10)
+    # ma3 anterior = 3.5 -> sahm = 0.0; ma3 nuevo = (3.5+3.5+4.4)/3 = 3.8 -> sahm = 0.3
+    alfred_unrate: list[dict[str, Any]] = []
+    for m_idx in range(15):
+        yr = 2021 + ((11 + m_idx) // 12)
+        mo = ((11 + m_idx) % 12) + 1
+        obs_d = date(yr, mo, 1)
+        rel_yr = yr + (1 if mo == 12 else 0)
+        rel_mo = 1 if mo == 12 else mo + 1
+        rel_d = date(rel_yr, rel_mo, 10 if m_idx == 14 else 5)
+        alfred_unrate.append(
+            {
+                "series_id": "UNRATE",
+                "observation_date": obs_d,
+                "release_date": rel_d,
+                "value": 4.4 if m_idx == 14 else 3.5,
+            }
+        )
+
+    s_dates = [date(2023, 3, 9), date(2023, 3, 10), date(2023, 3, 13)]
+    # Con cutoff 09:30 (>= 08:30 ET), el salto publicado el 2023-03-10 ya es visible el 2023-03-10
+    sahm_930 = _construir_unemp_sahm_proxy(s_dates, alfred_rows=alfred_unrate, cutoff_time="09:30")
+    assert math.isclose(sahm_930.iloc[0], 0.0, abs_tol=1e-9)
+    assert math.isclose(sahm_930.iloc[1], 0.3, abs_tol=1e-9)
+    assert math.isclose(sahm_930.iloc[2], 0.3, abs_tol=1e-9)
+
+    # Con cutoff 08:00 (< 08:30 ET), el 2023-03-10 aún rige el mes previo (0.0) y salta en 2023-03-13
+    sahm_800 = _construir_unemp_sahm_proxy(s_dates, alfred_rows=alfred_unrate, cutoff_time="08:00")
+    assert math.isclose(sahm_800.iloc[1], 0.0, abs_tol=1e-9)
+    assert math.isclose(sahm_800.iloc[2], 0.3, abs_tol=1e-9)
+
+
 def test_macro_desactualizado_lanza_error_claro():
     """Falla explícitamente si Silver Macro no incluye los ETFs y el calendario del PR #49."""
     macro_viejo = [{"session_date": date(2023, 1, 3), "vix_close": 20.0, "spx_log_ret_1d": 0.01, "tnx_chg_1d": 0.0}]
@@ -531,9 +583,12 @@ async def test_gold_etl_end_to_end_en_memoria(tmp_path: Path):
     await storage.save(DEFAULT_SILVER_SEC_10K_10Q_S3_KEY, compactor.compact(sec_10k_10q))
     await storage.save(DEFAULT_SILVER_ARTICULOS_S3_KEY, compactor.compact(articulos))
     await storage.save(
-        DEFAULT_ALFRED_S3_KEY,
+        DEFAULT_SILVER_ALFRED_S3_KEY,
         compactor.compact(
-            [{"series_id": "CPILFENS", "observation_date": date(2008, 1, 1), "release_date": date(2008, 2, 20), "value": 210.0}]
+            [
+                {"series_id": "CPILFENS", "observation_date": date(2008, 1, 1), "release_date": date(2008, 2, 20), "value": 210.0},
+                {"series_id": "UNRATE", "observation_date": date(2008, 1, 1), "release_date": date(2008, 2, 1), "value": 5.0},
+            ]
         ),
     )
 
@@ -544,8 +599,8 @@ async def test_gold_etl_end_to_end_en_memoria(tmp_path: Path):
 
     assert storage.closed is True
     assert summary["rows"] == 20  # 10 sesiones de 2010 × 2 bancos
-    assert summary["columns"] == len(GOLD_COLUMNS) == 52
-    assert summary["features"] == len(GOLD_FEATURE_COLUMNS) == 49
+    assert summary["columns"] == len(GOLD_COLUMNS) == 55
+    assert summary["features"] == len(GOLD_FEATURE_COLUMNS) == 52
     assert DEFAULT_GOLD_S3_KEY in storage.objects
     assert local_out.exists()
 

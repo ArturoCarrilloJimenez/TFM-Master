@@ -7,6 +7,8 @@ desde la API oficial de la Reserva Federal de St. Louis (FRED/ALFRED) para evita
 - `CPILFENS`: Índice de Precios al Consumo EE.UU. Subyacente (Core, sin energía ni alimentos, NSA).
 - `GDPC1_QOQ_ANN`: Crecimiento real anualizado QoQ del PIB EE.UU. calculado exactamente en el
   *vintage* del anuncio avance (`GDPC1`, inmune a cambios de año base BEA, 100 % cobertura 2008–2023).
+- `UNRATE`: Tasa de Desempleo U-3 EE.UU. (BLS, *Initial Release Only*, `output_type=4`), base
+  Point-in-Time para el indicador de deterioro laboral (`unemp_sahm_proxy`).
 """
 
 import argparse
@@ -27,7 +29,7 @@ from shared.logging import Logger
 logger = Logger("AlfredBronzeETL")
 
 FRED_OBSERVATIONS_URL: str = "https://api.stlouisfed.org/fred/series/observations"
-ALFRED_SERIES_DEFAULT: tuple[str, ...] = ("CPIAUCNS", "CPILFENS", "GDPC1_QOQ_ANN")
+ALFRED_SERIES_DEFAULT: tuple[str, ...] = ("CPIAUCNS", "CPILFENS", "GDPC1_QOQ_ANN", "UNRATE")
 DEFAULT_OBS_START: str = "2008-01-01"
 DEFAULT_OBS_END: str = "2023-12-31"
 DEFAULT_REALTIME_START: str = "2008-01-01"
