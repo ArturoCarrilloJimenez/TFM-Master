@@ -9,13 +9,18 @@ import pytest
 
 from infrastructure.compaction.parquet import ParquetCompactor
 from infrastructure.storage.base import BaseStorageRepository
+from mercado.alfred_extractor import DEFAULT_ALFRED_S3_KEY
 from mercado.etl_bronze import DEFAULT_MACRO_S3_KEY, DEFAULT_STOCKS_S3_KEY
 from mercado.etl_silver import (
+    DEFAULT_SILVER_ALFRED_S3_KEY,
+    DEFAULT_SILVER_CALENDAR_S3_KEY,
     DEFAULT_SILVER_MACRO_S3_KEY,
     DEFAULT_SILVER_STOCKS_S3_KEY,
+    SILVER_ALFRED_COLUMNS,
     SILVER_MACRO_COLUMNS,
     SILVER_STOCKS_COLUMNS,
     MercadoSilverETL,
+    transformar_alfred_silver,
     transformar_macro_silver,
     transformar_stocks_silver,
 )
@@ -206,36 +211,80 @@ def test_transformar_macro_silver_ffill_etfs_y_calendario():
     assert d2["is_fomc_prev_day"] is True
 
 
+def test_transformar_alfred_silver_deduplica_y_rechaza_leakage():
+    """Verifica Schema Enforcement de Silver ALFRED: primera publicación y release_date >= observation_date."""
+    bronze = [
+        {"series_id": "UNRATE", "observation_date": date(2023, 1, 1), "release_date": date(2023, 3, 10), "value": 3.5},
+        {"series_id": "UNRATE", "observation_date": date(2023, 1, 1), "release_date": date(2023, 2, 3), "value": 3.4},
+        {"series_id": "CPILFENS", "observation_date": date(2023, 1, 1), "release_date": date(2023, 2, 14), "value": 302.1},
+    ]
+    silver = transformar_alfred_silver(bronze)
+    assert len(silver) == 2
+    assert tuple(silver[0].keys()) == SILVER_ALFRED_COLUMNS
+    unrate = next(r for r in silver if r["series_id"] == "UNRATE")
+    assert unrate["release_date"] == date(2023, 2, 3)
+    assert unrate["value"] == 3.4
+
+    with pytest.raises(ValueError, match="Incoherencia temporal"):
+        transformar_alfred_silver(
+            [{"series_id": "UNRATE", "observation_date": date(2023, 2, 1), "release_date": date(2023, 1, 15), "value": 3.4}]
+        )
+
+
 @pytest.mark.asyncio
 async def test_etl_silver_end_to_end_y_dry_run(tmp_path: Path):
-    """Valida el flujo completo Bronze -> Silver (compactación ZSTD, R2 y dry_run)."""
+    """Valida el flujo completo Bronze -> Silver (stocks, macro, calendario y ALFRED)."""
     storage = _InMemoryStorage()
     compactor = ParquetCompactor()
 
     await storage.save(DEFAULT_STOCKS_S3_KEY, compactor.compact(_sample_stocks_bronze()))
     await storage.save(DEFAULT_MACRO_S3_KEY, compactor.compact(_sample_macro_bronze()))
+    await storage.save(
+        DEFAULT_ALFRED_S3_KEY,
+        compactor.compact(
+            [{"series_id": "UNRATE", "observation_date": date(2023, 11, 1), "release_date": date(2023, 12, 8), "value": 3.7}]
+        ),
+    )
 
     etl = MercadoSilverETL(compactor=compactor, storage=storage)
     local_stocks = tmp_path / "silver_stocks.parquet"
     local_macro = tmp_path / "silver_macro.parquet"
+    local_alfred = tmp_path / "silver_alfred.parquet"
 
     # 1. dry_run no persiste
-    res_dry = await etl.ejecutar(stocks_local_path=local_stocks, macro_local_path=local_macro, dry_run=True)
+    res_dry = await etl.ejecutar(
+        stocks_local_path=local_stocks,
+        macro_local_path=local_macro,
+        alfred_local_path=local_alfred,
+        dry_run=True,
+    )
     assert res_dry["stocks"]["dry_run"] is True
     assert not local_stocks.exists()
+    assert not local_alfred.exists()
     assert DEFAULT_SILVER_STOCKS_S3_KEY not in storage.objects
+    assert DEFAULT_SILVER_ALFRED_S3_KEY not in storage.objects
+    assert DEFAULT_SILVER_CALENDAR_S3_KEY not in storage.objects
 
     # 2. Ejecución real persiste local y R2 con tipos intactos
-    res = await etl.ejecutar(stocks_local_path=local_stocks, macro_local_path=local_macro, dry_run=False)
+    res = await etl.ejecutar(
+        stocks_local_path=local_stocks,
+        macro_local_path=local_macro,
+        alfred_local_path=local_alfred,
+        dry_run=False,
+    )
     await etl.close()
 
     assert res["stocks"]["rows"] == 4
     assert res["stocks"]["columns"] == len(SILVER_STOCKS_COLUMNS)
     assert res["macro"]["rows"] == 2
     assert res["macro"]["columns"] == len(SILVER_MACRO_COLUMNS)
-    assert local_stocks.exists() and local_macro.exists()
+    assert res["alfred"]["rows"] == 1
+    assert res["calendar"]["nfp_count"] >= 168
+    assert local_stocks.exists() and local_macro.exists() and local_alfred.exists()
     assert DEFAULT_SILVER_STOCKS_S3_KEY in storage.objects
     assert DEFAULT_SILVER_MACRO_S3_KEY in storage.objects
+    assert DEFAULT_SILVER_ALFRED_S3_KEY in storage.objects
+    assert DEFAULT_SILVER_CALENDAR_S3_KEY in storage.objects
     assert storage.closed is True
 
     recovered_stocks = compactor.decompact(storage.objects[DEFAULT_SILVER_STOCKS_S3_KEY])

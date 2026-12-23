@@ -169,17 +169,19 @@ class MercadoBronzeETL:
         s3_key: str = DEFAULT_CALENDAR_S3_KEY,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Valida y publica el calendario macroeconómico oficial (CPI + FOMC) en R2."""
+        """Valida y publica el calendario macroeconómico oficial (CPI + NFP + FOMC) en R2."""
         raw_bytes = source_path.read_bytes()
         payload = json.loads(raw_bytes.decode("utf-8"))
         cpi_dates = payload.get("cpi_release_dates", [])
         fomc_dates = payload.get("fomc_scheduled_dates", [])
-        if not cpi_dates or not fomc_dates:
-            raise ValueError(f"Calendario macro inválido en [{source_path}]: faltan fechas CPI o FOMC.")
+        nfp_dates = payload.get("nfp_release_dates", [])
+        if not cpi_dates or not fomc_dates or not nfp_dates:
+            raise ValueError(f"Calendario macro inválido en [{source_path}]: faltan fechas CPI, NFP o FOMC.")
 
         summary: dict[str, Any] = {
             "dataset": "calendar",
             "cpi_count": len(cpi_dates),
+            "nfp_count": len(nfp_dates),
             "fomc_count": len(fomc_dates),
             "bytes": len(raw_bytes),
             "s3_key": s3_key,
@@ -187,13 +189,14 @@ class MercadoBronzeETL:
         }
         if dry_run:
             logger.info(
-                f"[calendar] DRY-RUN: {len(cpi_dates)} fechas CPI y {len(fomc_dates)} FOMC ({len(raw_bytes):,} bytes)."
+                f"[calendar] DRY-RUN: {len(cpi_dates)} CPI, {len(nfp_dates)} NFP y {len(fomc_dates)} FOMC ({len(raw_bytes):,} bytes)."
             )
             return summary
 
         await self.storage.save(s3_key, raw_bytes)
         logger.info(
-            f"[calendar] Subido a R2 [{s3_key}] | {len(cpi_dates)} CPI | {len(fomc_dates)} FOMC | {len(raw_bytes):,} bytes."
+            f"[calendar] Subido a R2 [{s3_key}] | {len(cpi_dates)} CPI | {len(nfp_dates)} NFP | "
+            f"{len(fomc_dates)} FOMC | {len(raw_bytes):,} bytes."
         )
         return summary
 

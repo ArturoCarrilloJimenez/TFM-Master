@@ -12,7 +12,10 @@ from gold.etl_gold import (
     CAP_DAYS_8K_LLM,
     CAP_DAYS_10K,
     CAP_DAYS_10Q,
+    CAP_DAYS_FOMC,
+    CAP_DAYS_NFP,
     DEFAULT_GOLD_S3_KEY,
+    DEFAULT_SILVER_ALFRED_S3_KEY,
     DEFAULT_SILVER_ARTICULOS_S3_KEY,
     DEFAULT_SILVER_MACRO_S3_KEY,
     DEFAULT_SILVER_SEC_8K_S3_KEY,
@@ -22,6 +25,10 @@ from gold.etl_gold import (
     GOLD_FEATURE_COLUMNS,
     GOLD_NULLABLE_SENTIMENT_COLUMNS,
     GoldETL,
+    _construir_cpi_core_accel_z,
+    _construir_features_calendario_fomc,
+    _construir_features_calendario_nfp,
+    _construir_unemp_sahm_proxy,
     construir_features_macro,
     ensamblar_gold,
     mapear_eventos_a_sesion,
@@ -393,6 +400,136 @@ def test_sec_agrupacion_contadores_y_ema_articulos():
     assert 0.0 < by_date[d4]["news_sent_decay_3d"] < by_date[d3]["news_sent_decay_3d"]
 
 
+def test_features_calendario_fomc_cap_y_sep_window():
+    """Verifica days_to_next_fomc (0..5), days_since_last_fomc (1..5), Zero Leakage en tau=0 e is_fomc_sep_window."""
+    # 15 sesiones hábiles alrededor de una reunión ordinaria (enero) y una reunión SEP (marzo)
+    fechas = [
+        date(2023, 1, 25), date(2023, 1, 26), date(2023, 1, 27), date(2023, 1, 30), date(2023, 1, 31),
+        date(2023, 2, 1),  # FOMC ordinario (mes 2 -> no SEP)
+        date(2023, 2, 2), date(2023, 2, 3), date(2023, 2, 6), date(2023, 2, 7), date(2023, 2, 8),
+        date(2023, 3, 20), date(2023, 3, 21),
+        date(2023, 3, 22),  # FOMC SEP / Dot Plot (mes 3 -> SEP)
+        date(2023, 3, 23), date(2023, 3, 24), date(2023, 3, 27), date(2023, 3, 28),
+    ]
+    fomc_dates = [date(2023, 2, 1), date(2023, 3, 22)]
+    df_cal = _construir_features_calendario_fomc(fechas, fomc_dates=fomc_dates, cap_days=CAP_DAYS_FOMC)
+    by_d = {d: df_cal.iloc[i].to_dict() for i, d in enumerate(fechas)}
+
+    # Pre-FOMC ordinario: cap=5 en tau=-5, luego 4, 3, 2, 1, 0
+    assert by_d[date(2023, 1, 25)]["days_to_next_fomc"] == 5
+    assert by_d[date(2023, 1, 31)]["days_to_next_fomc"] == 1
+
+    # Día FOMC ordinario (tau=0 a 09:30 ET): aún NO ha ocurrido el anuncio -> days_since_last_fomc=5
+    assert by_d[date(2023, 2, 1)] == {"days_to_next_fomc": 0, "days_since_last_fomc": 5, "is_fomc_sep_window": 0}
+    # Post-FOMC ordinario: tau=+1..+5, pero is_fomc_sep_window siempre 0
+    assert by_d[date(2023, 2, 2)]["days_since_last_fomc"] == 1
+    assert by_d[date(2023, 2, 2)]["is_fomc_sep_window"] == 0
+    assert by_d[date(2023, 2, 6)]["days_since_last_fomc"] == 3
+    assert by_d[date(2023, 2, 8)]["days_since_last_fomc"] == 5
+
+    # FOMC con SEP / Dot Plot (marzo): is_fomc_sep_window=1 solo en tau in [0, +3]
+    assert by_d[date(2023, 3, 21)]["is_fomc_sep_window"] == 0
+    assert by_d[date(2023, 3, 22)] == {"days_to_next_fomc": 0, "days_since_last_fomc": 5, "is_fomc_sep_window": 1}
+    assert by_d[date(2023, 3, 23)]["is_fomc_sep_window"] == 1  # tau=+1
+    assert by_d[date(2023, 3, 24)]["is_fomc_sep_window"] == 1  # tau=+2
+    assert by_d[date(2023, 3, 27)]["is_fomc_sep_window"] == 1  # tau=+3
+    assert by_d[date(2023, 3, 28)]["is_fomc_sep_window"] == 0  # tau=+4 ya normalizado
+
+
+def test_cpi_core_accel_z_t0_causal_y_nan_fuera_de_anuncio():
+    """Verifica que `cpi_core_accel_z_t0` solo toma valor en el día del anuncio y es estrictamente causal."""
+    # Construir 24 meses sintéticos de CPILFENS (2008-2009) + 2 meses de 2010
+    alfred_rows: list[dict[str, Any]] = []
+    val = 210.0
+    for m_idx in range(26):
+        yr = 2008 + (m_idx // 12)
+        mo = (m_idx % 12) + 1
+        obs_d = date(yr, mo, 1)
+        rel_yr = yr + (1 if mo == 12 else 0)
+        rel_mo = 1 if mo == 12 else mo + 1
+        rel_d = date(rel_yr, rel_mo, 15)
+        # Aceleración notable en el último mes (m_idx == 25 -> publicado 2010-03-15)
+        step = 1.5 if m_idx == 25 else (0.2 + 0.05 * (m_idx % 3))
+        val += step
+        alfred_rows.append(
+            {
+                "series_id": "CPILFENS",
+                "observation_date": obs_d,
+                "release_date": rel_d,
+                "value": val,
+            }
+        )
+
+    session_dates = [date(2010, 3, 12), date(2010, 3, 15), date(2010, 3, 16)]
+    serie = _construir_cpi_core_accel_z(session_dates, alfred_rows=alfred_rows)
+
+    assert pd.isna(serie.iloc[0])  # Día previo sin IPC -> NaN
+    assert not pd.isna(serie.iloc[1]) and serie.iloc[1] > 1.0  # Día de aceleración -> z-score positivo alto
+    assert pd.isna(serie.iloc[2])  # Día posterior sin IPC -> NaN
+
+    # Casos borde: alfred vacío o sin serie CPILFENS -> todo NaN
+    assert _construir_cpi_core_accel_z(session_dates, alfred_rows=None).isna().all()
+    assert _construir_cpi_core_accel_z(session_dates, alfred_rows=[{"series_id": "OTHER"}]).isna().all()
+
+    # Caso borde FOMC: fechas sin FOMC posterior en la lista (fallback cap=5)
+    df_no_future = _construir_features_calendario_fomc(
+        [date(2025, 1, 2), date(2025, 1, 3)],
+        fomc_dates=[date(2024, 12, 18), date(2025, 1, 29)],
+        cap_days=CAP_DAYS_FOMC,
+    )
+    assert df_no_future["days_to_next_fomc"].tolist() == [5, 5]
+    assert df_no_future["days_since_last_fomc"].tolist() == [5, 5]
+
+
+def test_features_calendario_nfp_y_unemp_sahm_proxy_causal():
+    """Verifica contadores acotados NFP (0..5 y 1..5) y Regla de Sahm causal respetando cutoff_time."""
+    fechas = [
+        date(2023, 2, 27), date(2023, 2, 28), date(2023, 3, 1), date(2023, 3, 2),
+        date(2023, 3, 3),  # Día previo? No: NFP real fue 2023-03-10
+        date(2023, 3, 6), date(2023, 3, 7), date(2023, 3, 8), date(2023, 3, 9),
+        date(2023, 3, 10),  # NFP marzo 2023 (08:30 ET)
+        date(2023, 3, 13), date(2023, 3, 14), date(2023, 3, 15),
+    ]
+    df_nfp = _construir_features_calendario_nfp(fechas, nfp_dates=[date(2023, 3, 10)], cap_days=CAP_DAYS_NFP)
+    by_d = {d: df_nfp.iloc[i].to_dict() for i, d in enumerate(fechas)}
+
+    assert by_d[date(2023, 3, 9)] == {"days_to_next_nfp": 1, "days_since_last_nfp": 5}
+    assert by_d[date(2023, 3, 10)] == {"days_to_next_nfp": 0, "days_since_last_nfp": 5}
+    assert by_d[date(2023, 3, 13)] == {"days_to_next_nfp": 5, "days_since_last_nfp": 1}
+    assert by_d[date(2023, 3, 15)] == {"days_to_next_nfp": 5, "days_since_last_nfp": 3}
+
+    # 15 meses de UNRATE: 14 meses estables en 3.5 %, último mes salta a 4.4 % (publicado 2023-03-10)
+    # ma3 anterior = 3.5 -> sahm = 0.0; ma3 nuevo = (3.5+3.5+4.4)/3 = 3.8 -> sahm = 0.3
+    alfred_unrate: list[dict[str, Any]] = []
+    for m_idx in range(15):
+        yr = 2021 + ((11 + m_idx) // 12)
+        mo = ((11 + m_idx) % 12) + 1
+        obs_d = date(yr, mo, 1)
+        rel_yr = yr + (1 if mo == 12 else 0)
+        rel_mo = 1 if mo == 12 else mo + 1
+        rel_d = date(rel_yr, rel_mo, 10 if m_idx == 14 else 5)
+        alfred_unrate.append(
+            {
+                "series_id": "UNRATE",
+                "observation_date": obs_d,
+                "release_date": rel_d,
+                "value": 4.4 if m_idx == 14 else 3.5,
+            }
+        )
+
+    s_dates = [date(2023, 3, 9), date(2023, 3, 10), date(2023, 3, 13)]
+    # Con cutoff 09:30 (>= 08:30 ET), el salto publicado el 2023-03-10 ya es visible el 2023-03-10
+    sahm_930 = _construir_unemp_sahm_proxy(s_dates, alfred_rows=alfred_unrate, cutoff_time="09:30")
+    assert math.isclose(sahm_930.iloc[0], 0.0, abs_tol=1e-9)
+    assert math.isclose(sahm_930.iloc[1], 0.3, abs_tol=1e-9)
+    assert math.isclose(sahm_930.iloc[2], 0.3, abs_tol=1e-9)
+
+    # Con cutoff 08:00 (< 08:30 ET), el 2023-03-10 aún rige el mes previo (0.0) y salta en 2023-03-13
+    sahm_800 = _construir_unemp_sahm_proxy(s_dates, alfred_rows=alfred_unrate, cutoff_time="08:00")
+    assert math.isclose(sahm_800.iloc[1], 0.0, abs_tol=1e-9)
+    assert math.isclose(sahm_800.iloc[2], 0.3, abs_tol=1e-9)
+
+
 def test_macro_desactualizado_lanza_error_claro():
     """Falla explícitamente si Silver Macro no incluye los ETFs y el calendario del PR #49."""
     macro_viejo = [{"session_date": date(2023, 1, 3), "vix_close": 20.0, "spx_log_ret_1d": 0.01, "tnx_chg_1d": 0.0}]
@@ -445,6 +582,15 @@ async def test_gold_etl_end_to_end_en_memoria(tmp_path: Path):
     await storage.save(DEFAULT_SILVER_SEC_8K_S3_KEY, compactor.compact(sec_8k))
     await storage.save(DEFAULT_SILVER_SEC_10K_10Q_S3_KEY, compactor.compact(sec_10k_10q))
     await storage.save(DEFAULT_SILVER_ARTICULOS_S3_KEY, compactor.compact(articulos))
+    await storage.save(
+        DEFAULT_SILVER_ALFRED_S3_KEY,
+        compactor.compact(
+            [
+                {"series_id": "CPILFENS", "observation_date": date(2008, 1, 1), "release_date": date(2008, 2, 20), "value": 210.0},
+                {"series_id": "UNRATE", "observation_date": date(2008, 1, 1), "release_date": date(2008, 2, 1), "value": 5.0},
+            ]
+        ),
+    )
 
     local_out = tmp_path / "gold_test.parquet"
     etl = GoldETL(storage=storage, compactor=compactor)
@@ -453,8 +599,8 @@ async def test_gold_etl_end_to_end_en_memoria(tmp_path: Path):
 
     assert storage.closed is True
     assert summary["rows"] == 20  # 10 sesiones de 2010 × 2 bancos
-    assert summary["columns"] == len(GOLD_COLUMNS) == 50
-    assert summary["features"] == len(GOLD_FEATURE_COLUMNS) == 47
+    assert summary["columns"] == len(GOLD_COLUMNS) == 55
+    assert summary["features"] == len(GOLD_FEATURE_COLUMNS) == 52
     assert DEFAULT_GOLD_S3_KEY in storage.objects
     assert local_out.exists()
 

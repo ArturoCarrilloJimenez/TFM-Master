@@ -25,6 +25,8 @@ from dependencies.dependencies import get_compactor, get_storage_repository
 from infrastructure.compaction.base import BaseDataCompactor
 from infrastructure.storage.base import BaseStorageRepository
 from mercado.etl_silver import (
+    DEFAULT_SILVER_ALFRED_S3_KEY,
+    DEFAULT_SILVER_CALENDAR_S3_KEY,
     DEFAULT_SILVER_MACRO_S3_KEY,
     DEFAULT_SILVER_STOCKS_S3_KEY,
 )
@@ -32,13 +34,14 @@ from shared.logging import Logger
 
 logger = Logger("GoldETL")
 
-# Claves Silver canónicas en R2 (evitamos importar módulos con dependencias pesadas de ML/LLM)
+# Claves Silver canónicas en R2 (Gold lee estrictamente desde Capa Silver `processed/`)
 DEFAULT_SILVER_ARTICULOS_S3_KEY: str = "processed/huggingface/multisource_bancos_2010_2023.parquet"
 DEFAULT_SILVER_SEC_8K_S3_KEY: str = "processed/sec/8k-exhibits-sentiment-2010-2023.parquet"
 DEFAULT_SILVER_SEC_10K_10Q_S3_KEY: str = "processed/sec/10k-10q-2010-2023.parquet"
 
 NY_TZ = ZoneInfo("America/New_York")
 NYSE_CLOSE_TIME = time(16, 0)
+BLS_RELEASE_TIME = time(8, 30)
 DEFAULT_CUTOFF_TIME = "09:30"
 DEFAULT_START_YEAR = 2010
 DEFAULT_END_YEAR = 2023
@@ -62,6 +65,11 @@ SEC_SUBSTANTIVE_ITEMS: frozenset[str] = frozenset(
 CAP_DAYS_8K_LLM: int = 65
 CAP_DAYS_10Q: int = 10
 CAP_DAYS_10K: int = 15
+CAP_DAYS_FOMC: int = 5
+CAP_DAYS_NFP: int = 5
+FOMC_SEP_MONTHS: frozenset[int] = frozenset({3, 6, 9, 12})
+FOMC_SEP_WINDOW_MAX_TAU: int = 3
+DEFAULT_MACRO_CALENDAR_PATH: Path = Path(__file__).resolve().parents[1] / "shared" / "macro_calendar_us.json"
 NEWS_EMA_HALFLIFE: float = 3.0
 
 REQUIRED_SILVER_MACRO_COLUMNS: frozenset[str] = frozenset(
@@ -74,8 +82,6 @@ REQUIRED_SILVER_MACRO_COLUMNS: frozenset[str] = frozenset(
         "lqd_log_ret_1d",
         "kre_log_ret_1d",
         "tlt_log_ret_1d",
-        "is_cpi_day",
-        "is_fomc_prev_day",
     }
 )
 
@@ -140,8 +146,13 @@ GOLD_MACRO_COLUMNS: tuple[str, ...] = (
     "rel_ret_vs_spx_1d_t1",
     "beta_spx_60d",
     "tnx_chg_1d_t1",
-    "is_cpi_day",
-    "is_fomc_prev_day",
+    "cpi_core_accel_z_t0",
+    "unemp_sahm_proxy",
+    "days_to_next_nfp",
+    "days_since_last_nfp",
+    "days_to_next_fomc",
+    "days_since_last_fomc",
+    "is_fomc_sep_window",
 )
 
 GOLD_FEATURE_COLUMNS: tuple[str, ...] = (
@@ -163,6 +174,8 @@ GOLD_NULLABLE_SENTIMENT_COLUMNS: frozenset[str] = frozenset(
         "news_sent_date_only_t0",
         "news_sent_max_t0",
         "news_sent_min_t0",
+        "cpi_core_accel_z_t0",
+        "unemp_sahm_proxy",
     }
 )
 
@@ -406,8 +419,267 @@ def construir_features_stocks(stocks_rows: list[dict[str, Any]]) -> pd.DataFrame
     return pd.concat(bloques, ignore_index=True)
 
 
-def construir_features_macro(macro_rows: list[dict[str, Any]]) -> pd.DataFrame:
-    """Construye las 11 variables macro puras (con `shift(1)` salvo flags CPI/FOMC).
+def _cargar_fechas_calendario_local(
+    key: str,
+    calendar_path: Path = DEFAULT_MACRO_CALENDAR_PATH,
+) -> list[date]:
+    """Carga una lista de fechas oficiales (`fomc_scheduled_dates`, `nfp_release_dates`) desde JSON local."""
+    payload = json.loads(calendar_path.read_text(encoding="utf-8"))
+    raw = payload.get(key, [])
+    if not raw:
+        raise ValueError(f"Calendario [{key}] vacío o inválido en [{calendar_path}].")
+    return sorted(_to_date(d) for d in raw)
+
+
+def _cargar_fechas_fomc_programadas(calendar_path: Path = DEFAULT_MACRO_CALENDAR_PATH) -> list[date]:
+    """Carga las fechas oficiales de anuncios FOMC programados desde `macro_calendar_us.json`."""
+    return _cargar_fechas_calendario_local("fomc_scheduled_dates", calendar_path=calendar_path)
+
+
+def _cargar_fechas_nfp_programadas(calendar_path: Path = DEFAULT_MACRO_CALENDAR_PATH) -> list[date]:
+    """Carga las fechas oficiales de publicación NFP / Employment Situation desde `macro_calendar_us.json`."""
+    return _cargar_fechas_calendario_local("nfp_release_dates", calendar_path=calendar_path)
+
+
+def _construir_contadores_calendario_evento(
+    session_dates: list[date],
+    event_dates: list[date],
+    cap_days: int,
+) -> tuple[list[int], list[int], list[tuple[int, date]], list[int]]:
+    """Calcula contadores acotados (`days_to_next` en `0..cap`, `days_since_last` en `1..cap`) para eventos programados."""
+    fechas_ev = sorted(event_dates)
+    n_sessions = len(session_dates)
+
+    ev_idx_and_date: list[tuple[int, date]] = []
+    first_session = session_dates[0] if session_dates else None
+    for ed in fechas_ev:
+        if first_session is not None and ed < first_session:
+            continue
+        pos = bisect_left(session_dates, ed)
+        if pos < n_sessions:
+            ev_idx_and_date.append((pos, ed))
+
+    ev_indices = [x[0] for x in ev_idx_and_date]
+    days_to_next: list[int] = []
+    days_since_last: list[int] = []
+
+    for idx, d in enumerate(session_dates):
+        pos_next = bisect_left(ev_indices, idx)
+        if pos_next < len(ev_indices):
+            next_idx, _ = ev_idx_and_date[pos_next]
+            d_to_next = min(next_idx - idx, cap_days)
+        else:
+            pos_raw = bisect_left(fechas_ev, d)
+            if pos_raw < len(fechas_ev):
+                cal_diff = (fechas_ev[pos_raw] - d).days
+                d_to_next = min(max(cal_diff, 0), cap_days)
+            else:
+                d_to_next = cap_days
+
+        pos_prev = pos_next - 1
+        if pos_prev >= 0:
+            prev_idx, _ = ev_idx_and_date[pos_prev]
+            d_since_last = min(idx - prev_idx, cap_days)
+        else:
+            d_since_last = cap_days
+
+        days_to_next.append(int(d_to_next))
+        days_since_last.append(int(d_since_last))
+
+    return days_to_next, days_since_last, ev_idx_and_date, ev_indices
+
+
+def _construir_features_calendario_fomc(
+    session_dates: list[date],
+    fomc_dates: list[date] | None = None,
+    cap_days: int = CAP_DAYS_FOMC,
+) -> pd.DataFrame:
+    """Construye los contadores acotados FOMC (`0..cap_days`, `1..cap_days`) y `is_fomc_sep_window`.
+
+    Regla estricta de Zero Data Leakage (corte 09:30 AM ET vs anuncio FOMC 14:00 ET):
+    - En la mañana del día del anuncio (`tau = 0`), `days_to_next_fomc = 0` y `days_since_last_fomc`
+      mide las sesiones desde la reunión *anterior* (no la de hoy, que aún no ha ocurrido).
+    - En la primera apertura posterior (`tau = +1`), `days_since_last_fomc = 1` (subsume `is_fomc_prev_day`).
+    - `is_fomc_sep_window = 1` únicamente en `tau in [0, +3]` para reuniones trimestrales con SEP / Dot Plot
+      (marzo, junio, septiembre y diciembre), 100 % públicas con >1 año de antelación.
+    """
+    fechas_fomc = sorted(fomc_dates) if fomc_dates is not None else _cargar_fechas_fomc_programadas()
+    days_to_next, days_since_last, fomc_idx_and_date, fomc_indices = _construir_contadores_calendario_evento(
+        session_dates=session_dates,
+        event_dates=fechas_fomc,
+        cap_days=cap_days,
+    )
+
+    is_sep_window: list[int] = []
+    for idx, d in enumerate(session_dates):
+        pos_next = bisect_left(fomc_indices, idx)
+        if pos_next < len(fomc_indices):
+            next_idx, next_fd = fomc_idx_and_date[pos_next]
+            is_sep_today = (next_idx == idx) and (next_fd.month in FOMC_SEP_MONTHS)
+        else:
+            pos_raw = bisect_left(fechas_fomc, d)
+            is_sep_today = (
+                pos_raw < len(fechas_fomc)
+                and (fechas_fomc[pos_raw] - d).days == 0
+                and (fechas_fomc[pos_raw].month in FOMC_SEP_MONTHS)
+            )
+
+        pos_prev = pos_next - 1
+        if pos_prev >= 0:
+            prev_idx, prev_fd = fomc_idx_and_date[pos_prev]
+            raw_since = idx - prev_idx
+            is_sep_post = (1 <= raw_since <= FOMC_SEP_WINDOW_MAX_TAU) and (prev_fd.month in FOMC_SEP_MONTHS)
+        else:
+            is_sep_post = False
+
+        is_sep_window.append(1 if (is_sep_today or is_sep_post) else 0)
+
+    return pd.DataFrame(
+        {
+            "days_to_next_fomc": pd.Series(days_to_next, dtype="int64"),
+            "days_since_last_fomc": pd.Series(days_since_last, dtype="int64"),
+            "is_fomc_sep_window": pd.Series(is_sep_window, dtype="int64"),
+        }
+    )
+
+
+def _construir_features_calendario_nfp(
+    session_dates: list[date],
+    nfp_dates: list[date] | None = None,
+    cap_days: int = CAP_DAYS_NFP,
+) -> pd.DataFrame:
+    """Construye los contadores acotados NFP (`days_to_next_nfp` en `0..5` y `days_since_last_nfp` en `1..5`).
+
+    Análogo a FOMC (`cap = 5`, sin NaN ni solapamiento mensual):
+    - `days_to_next_nfp == 1` en `t-1` (compresión previa `0.76x`).
+    - `days_to_next_nfp == 0` en `t=0` (mañana de publicación NFP `08:30 ET`, choque `1.20x`).
+    - `days_since_last_nfp == 1` en `t+1` (arrastre post-NFP `1.22x`).
+    """
+    fechas_nfp = sorted(nfp_dates) if nfp_dates is not None else _cargar_fechas_nfp_programadas()
+    days_to_next, days_since_last, _, _ = _construir_contadores_calendario_evento(
+        session_dates=session_dates,
+        event_dates=fechas_nfp,
+        cap_days=cap_days,
+    )
+    return pd.DataFrame(
+        {
+            "days_to_next_nfp": pd.Series(days_to_next, dtype="int64"),
+            "days_since_last_nfp": pd.Series(days_since_last, dtype="int64"),
+        }
+    )
+
+
+def _construir_unemp_sahm_proxy(
+    session_dates: list[date],
+    alfred_rows: list[dict[str, Any]] | None = None,
+    cutoff_time: str = DEFAULT_CUTOFF_TIME,
+) -> pd.Series:
+    """Calcula `unemp_sahm_proxy` (Regla de Sahm causal sobre `UNRATE` Point-in-Time).
+
+    Fórmula (Sahm, 2019): `ma3(UNRATE) - min_12m(ma3(UNRATE)) >= 0`, alineada a `session_date`
+    estrictamente por `release_date` (`08:30 AM ET`) mediante `merge_asof(direction="backward")`:
+    - Si `cutoff_time >= 08:30`, el dato publicado hoy ya es visible en `t+0` (`allow_exact_matches=True`).
+    - Si `cutoff_time < 08:30`, solo son visibles publicaciones estrictamente anteriores (`allow_exact_matches=False`).
+    """
+    if not alfred_rows or not session_dates:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    df_a = pd.DataFrame(alfred_rows)
+    if df_a.empty or "series_id" not in df_a.columns:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    df_u = df_a[df_a["series_id"] == "UNRATE"].copy()
+    if df_u.empty:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    df_u["observation_date"] = df_u["observation_date"].map(_to_date)
+    df_u["release_date"] = df_u["release_date"].map(_to_date)
+    df_u["value"] = df_u["value"].astype(float)
+    df_u = df_u.sort_values("observation_date").reset_index(drop=True)
+
+    ma3 = df_u["value"].rolling(3, min_periods=3).mean()
+    min12 = ma3.rolling(12, min_periods=12).min()
+    df_u["unemp_sahm_proxy"] = (ma3 - min12).clip(lower=0.0)
+    df_u = df_u.dropna(subset=["unemp_sahm_proxy"]).sort_values("release_date")
+    if df_u.empty:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    # Si hubiera dos observaciones publicadas el mismo día, conservar la observación más reciente
+    df_u = df_u.drop_duplicates(subset=["release_date"], keep="last")
+
+    left = pd.DataFrame({"session_ts": pd.to_datetime(session_dates)})
+    right = pd.DataFrame(
+        {
+            "release_ts": pd.to_datetime(df_u["release_date"]),
+            "unemp_sahm_proxy": df_u["unemp_sahm_proxy"].to_numpy(dtype=float),
+        }
+    ).sort_values("release_ts")
+
+    allow_exact = _parse_cutoff_time(cutoff_time) >= BLS_RELEASE_TIME
+    merged = pd.merge_asof(
+        left,
+        right,
+        left_on="session_ts",
+        right_on="release_ts",
+        direction="backward",
+        allow_exact_matches=allow_exact,
+    )
+    return merged["unemp_sahm_proxy"].astype("float64")
+
+
+def _construir_cpi_core_accel_z(
+    session_dates: list[date],
+    alfred_rows: list[dict[str, Any]] | None = None,
+) -> pd.Series:
+    """Calcula `cpi_core_accel_z_t0` a partir de `CPILFENS` (IPC Subyacente NSA, sin revisiones).
+
+    Mide si la inflación subyacente interanual se acelera (`>0`) o se frena (`<0`) respecto a su
+    ritmo de los 12 meses previos ya publicados (z-score estrictamente causal). Solo toma valor el
+    día de publicación (`08:30 AM ET -> t+0`) y es `NaN` el resto de sesiones.
+    """
+    if not alfred_rows:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    df_a = pd.DataFrame(alfred_rows)
+    if df_a.empty or "series_id" not in df_a.columns:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    df_core = df_a[df_a["series_id"] == "CPILFENS"].copy()
+    if df_core.empty:
+        return pd.Series([np.nan] * len(session_dates), dtype="float64")
+
+    df_core["observation_date"] = df_core["observation_date"].map(_to_date)
+    df_core["release_date"] = df_core["release_date"].map(_to_date)
+    df_core["value"] = df_core["value"].astype(float)
+    df_core = df_core.sort_values("observation_date").reset_index(drop=True)
+
+    yoy = (df_core["value"] / df_core["value"].shift(12) - 1.0) * 100.0
+    accel = yoy - yoy.shift(1)
+    mu12 = accel.shift(1).rolling(12, min_periods=6).mean()
+    sd12 = accel.shift(1).rolling(12, min_periods=6).std()
+    df_core["cpi_core_accel_z"] = (accel - mu12) / (sd12 + 1e-8)
+
+    by_session: dict[date, float] = {}
+    first_session = session_dates[0]
+    for _, row in df_core.dropna(subset=["cpi_core_accel_z"]).iterrows():
+        rel_d = row["release_date"]
+        if rel_d < first_session:
+            continue
+        pos = bisect_left(session_dates, rel_d)
+        if pos < len(session_dates) and (session_dates[pos] - rel_d).days <= 4:
+            by_session[session_dates[pos]] = float(row["cpi_core_accel_z"])
+
+    return pd.Series([by_session.get(d, np.nan) for d in session_dates], dtype="float64")
+
+
+def construir_features_macro(
+    macro_rows: list[dict[str, Any]],
+    fomc_dates: list[date] | None = None,
+    nfp_dates: list[date] | None = None,
+    alfred_rows: list[dict[str, Any]] | None = None,
+    cutoff_time: str = DEFAULT_CUTOFF_TIME,
+) -> pd.DataFrame:
+    """Construye las 16 variables macro puras (con `shift(1)` salvo calendario FOMC/NFP y datos BLS 08:30 ET).
 
     Devuelve también `_raw_spx_log_ret_1d` para el cálculo de `beta_spx_60d` al cruzar con stocks.
     """
@@ -440,6 +712,25 @@ def construir_features_macro(macro_rows: list[dict[str, Any]]) -> pd.DataFrame:
     kre_rv_20 = kre_ret.rolling(20, min_periods=20).std()
     spx_ret_5d = spx_ret.rolling(5, min_periods=5).sum()
 
+    session_dates_list = df["session_date"].tolist()
+    df_fomc_cal = _construir_features_calendario_fomc(
+        session_dates=session_dates_list,
+        fomc_dates=fomc_dates,
+    )
+    df_nfp_cal = _construir_features_calendario_nfp(
+        session_dates=session_dates_list,
+        nfp_dates=nfp_dates,
+    )
+    cpi_core_z = _construir_cpi_core_accel_z(
+        session_dates=session_dates_list,
+        alfred_rows=alfred_rows,
+    )
+    unemp_sahm = _construir_unemp_sahm_proxy(
+        session_dates=session_dates_list,
+        alfred_rows=alfred_rows,
+        cutoff_time=cutoff_time,
+    )
+
     return pd.DataFrame(
         {
             "session_date": df["session_date"],
@@ -453,8 +744,13 @@ def construir_features_macro(macro_rows: list[dict[str, Any]]) -> pd.DataFrame:
             "spx_log_ret_1d_t1": spx_ret.shift(1),
             "spx_ret_5d_t1": spx_ret_5d.shift(1),
             "tnx_chg_1d_t1": tnx_chg.shift(1),
-            "is_cpi_day": df["is_cpi_day"].astype(bool).astype("int64"),
-            "is_fomc_prev_day": df["is_fomc_prev_day"].astype(bool).astype("int64"),
+            "cpi_core_accel_z_t0": cpi_core_z,
+            "unemp_sahm_proxy": unemp_sahm,
+            "days_to_next_nfp": df_nfp_cal["days_to_next_nfp"],
+            "days_since_last_nfp": df_nfp_cal["days_since_last_nfp"],
+            "days_to_next_fomc": df_fomc_cal["days_to_next_fomc"],
+            "days_since_last_fomc": df_fomc_cal["days_since_last_fomc"],
+            "is_fomc_sep_window": df_fomc_cal["is_fomc_sep_window"],
         }
     )
 
@@ -653,6 +949,19 @@ def validar_contrato_gold(df_gold: pd.DataFrame) -> None:
         raise ValueError("days_since_last_10q fuera de rango.")
     if not df_gold["days_since_last_10k"].between(0, CAP_DAYS_10K).all():
         raise ValueError("days_since_last_10k fuera de rango.")
+    if not df_gold["days_to_next_fomc"].between(0, CAP_DAYS_FOMC).all():
+        raise ValueError("days_to_next_fomc fuera de rango.")
+    if not df_gold["days_since_last_fomc"].between(1, CAP_DAYS_FOMC).all():
+        raise ValueError("days_since_last_fomc fuera de rango.")
+    if not df_gold["is_fomc_sep_window"].isin([0, 1]).all():
+        raise ValueError("is_fomc_sep_window fuera de rango (debe ser 0 o 1).")
+    if not df_gold["days_to_next_nfp"].between(0, CAP_DAYS_NFP).all():
+        raise ValueError("days_to_next_nfp fuera de rango.")
+    if not df_gold["days_since_last_nfp"].between(1, CAP_DAYS_NFP).all():
+        raise ValueError("days_since_last_nfp fuera de rango.")
+    sahm_non_null = df_gold["unemp_sahm_proxy"].dropna()
+    if not sahm_non_null.empty and (sahm_non_null < 0.0).any():
+        raise ValueError("unemp_sahm_proxy contiene valores negativos.")
 
 
 def ensamblar_gold(
@@ -661,18 +970,27 @@ def ensamblar_gold(
     sec_8k_rows: list[dict[str, Any]],
     sec_10k_10q_rows: list[dict[str, Any]],
     articulos_rows: list[dict[str, Any]],
+    alfred_rows: list[dict[str, Any]] | None = None,
+    fomc_dates: list[date] | None = None,
+    nfp_dates: list[date] | None = None,
     start_year: int = DEFAULT_START_YEAR,
     end_year: int = DEFAULT_END_YEAR,
     cutoff_time: str = DEFAULT_CUTOFF_TIME,
     ema_halflife: float = NEWS_EMA_HALFLIFE,
 ) -> list[dict[str, Any]]:
-    """Unifica las 5 fuentes Silver en la matriz Gold validada (`46` features + `1` target).
+    """Unifica las fuentes Silver (+ ALFRED Silver) en la matriz Gold validada (`52` features + `1` target).
 
     Returns:
         Lista de diccionarios planos lista para compactar con `BaseDataCompactor.compact()`.
     """
     df_stocks = construir_features_stocks(stocks_rows)
-    df_macro = construir_features_macro(macro_rows)
+    df_macro = construir_features_macro(
+        macro_rows,
+        fomc_dates=fomc_dates,
+        nfp_dates=nfp_dates,
+        alfred_rows=alfred_rows,
+        cutoff_time=cutoff_time,
+    )
 
     # Cruce Stocks + Macro sobre todo 2009-2023 para calcular `beta_spx_60d` y `rel_ret_vs_spx_1d_t1`
     df_mkt = df_stocks.merge(df_macro, on="session_date", how="inner")
@@ -733,8 +1051,11 @@ def ensamblar_gold(
         "days_since_prev_session",
         "is_quarter_end",
         "is_ex_dividend",
-        "is_cpi_day",
-        "is_fomc_prev_day",
+        "days_to_next_nfp",
+        "days_since_last_nfp",
+        "days_to_next_fomc",
+        "days_since_last_fomc",
+        "is_fomc_sep_window",
     }
 
     records: list[dict[str, Any]] = []
@@ -769,6 +1090,22 @@ class GoldETL:
         """Cierra limpiamente el pool de almacenamiento."""
         await self.storage.close()
 
+    async def _cargar_calendario_silver(self, calendar_silver_key: str) -> tuple[list[date], list[date]]:
+        """Lee `processed/calendar/macro_calendar_us.json` desde R2 con fallback al maestro local."""
+        try:
+            raw_cal = await self.storage.get(calendar_silver_key)
+            payload = json.loads(raw_cal.decode("utf-8"))
+            fomc = sorted(_to_date(d) for d in payload.get("fomc_scheduled_dates", []))
+            nfp = sorted(_to_date(d) for d in payload.get("nfp_release_dates", []))
+            if fomc and nfp:
+                return fomc, nfp
+        except Exception as exc:
+            logger.warning(
+                f"Calendario Silver [{calendar_silver_key}] no disponible en R2 ({exc}); "
+                f"usando maestro local [{DEFAULT_MACRO_CALENDAR_PATH}]."
+            )
+        return _cargar_fechas_fomc_programadas(), _cargar_fechas_nfp_programadas()
+
     async def ejecutar(
         self,
         stocks_silver_key: str = DEFAULT_SILVER_STOCKS_S3_KEY,
@@ -776,6 +1113,8 @@ class GoldETL:
         sec_8k_silver_key: str = DEFAULT_SILVER_SEC_8K_S3_KEY,
         sec_10k_10q_silver_key: str = DEFAULT_SILVER_SEC_10K_10Q_S3_KEY,
         articulos_silver_key: str = DEFAULT_SILVER_ARTICULOS_S3_KEY,
+        alfred_silver_key: str = DEFAULT_SILVER_ALFRED_S3_KEY,
+        calendar_silver_key: str = DEFAULT_SILVER_CALENDAR_S3_KEY,
         gold_s3_key: str = DEFAULT_GOLD_S3_KEY,
         gold_local_path: Path | None = DEFAULT_GOLD_LOCAL_PATH,
         start_year: int = DEFAULT_START_YEAR,
@@ -783,13 +1122,22 @@ class GoldETL:
         cutoff_time: str = DEFAULT_CUTOFF_TIME,
         dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Ejecuta el pipeline Gold completo desde R2."""
-        logger.info("Leyendo las 5 tablas Silver desde R2...")
+        """Ejecuta el pipeline Gold completo leyendo estrictamente desde Capa Silver (`processed/`) en R2."""
+        logger.info("Leyendo las 6 tablas Silver + calendario Silver desde R2 (`processed/`)...")
         raw_stocks = await self.storage.get(stocks_silver_key)
         raw_macro = await self.storage.get(macro_silver_key)
         raw_sec_8k = await self.storage.get(sec_8k_silver_key)
         raw_sec_10k = await self.storage.get(sec_10k_10q_silver_key)
         raw_articulos = await self.storage.get(articulos_silver_key)
+        fomc_dates, nfp_dates = await self._cargar_calendario_silver(calendar_silver_key)
+        try:
+            raw_alfred = await self.storage.get(alfred_silver_key)
+            alfred_rows = self.compactor.decompact(raw_alfred)
+        except Exception:
+            logger.warning(
+                f"No se encontró [{alfred_silver_key}] en R2; `cpi_core_accel_z_t0` y `unemp_sahm_proxy` quedarán en NaN."
+            )
+            alfred_rows = []
 
         stocks_rows = self.compactor.decompact(raw_stocks)
         macro_rows = self.compactor.decompact(raw_macro)
@@ -798,8 +1146,9 @@ class GoldETL:
         articulos_rows = self.compactor.decompact(raw_articulos)
 
         logger.info(
-            f"Silver cargados | stocks={len(stocks_rows):,} | macro={len(macro_rows):,} | "
-            f"sec_8k={len(sec_8k_rows):,} | sec_10k_10q={len(sec_10k_rows):,} | articulos={len(articulos_rows):,}"
+            f"Fuentes Silver cargadas | stocks={len(stocks_rows):,} | macro={len(macro_rows):,} | "
+            f"sec_8k={len(sec_8k_rows):,} | sec_10k_10q={len(sec_10k_rows):,} | "
+            f"articulos={len(articulos_rows):,} | alfred={len(alfred_rows):,}"
         )
 
         gold_rows = ensamblar_gold(
@@ -808,6 +1157,9 @@ class GoldETL:
             sec_8k_rows=sec_8k_rows,
             sec_10k_10q_rows=sec_10k_rows,
             articulos_rows=articulos_rows,
+            alfred_rows=alfred_rows,
+            fomc_dates=fomc_dates,
+            nfp_dates=nfp_dates,
             start_year=start_year,
             end_year=end_year,
             cutoff_time=cutoff_time,

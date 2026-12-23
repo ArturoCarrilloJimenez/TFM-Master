@@ -114,6 +114,7 @@ async def test_etl_bronze_calendario_sube_json_a_r2():
     res_dry = await etl.ejecutar_calendario(dry_run=True)
     assert res_dry["dry_run"] is True
     assert res_dry["cpi_count"] >= 180
+    assert res_dry["nfp_count"] >= 168
     assert res_dry["fomc_count"] >= 119
     assert DEFAULT_CALENDAR_S3_KEY not in storage.objects
 
