@@ -11,8 +11,9 @@ Implementa estrictamente el contrato de Capa Gold (`gold/market_sentiment_2010_2
 
 import argparse
 import asyncio
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from datetime import date, time
+import json
 import math
 from pathlib import Path
 from typing import Any
@@ -38,6 +39,7 @@ logger = Logger("GoldETL")
 DEFAULT_SILVER_ARTICULOS_S3_KEY: str = "processed/huggingface/multisource_bancos_2010_2023.parquet"
 DEFAULT_SILVER_SEC_8K_S3_KEY: str = "processed/sec/8k-exhibits-sentiment-2010-2023.parquet"
 DEFAULT_SILVER_SEC_10K_10Q_S3_KEY: str = "processed/sec/10k-10q-2010-2023.parquet"
+DEFAULT_ALFRED_S3_KEY: str = "raw/alfred/macro_releases_2008_2023.parquet"
 
 NY_TZ = ZoneInfo("America/New_York")
 NYSE_CLOSE_TIME = time(16, 0)
