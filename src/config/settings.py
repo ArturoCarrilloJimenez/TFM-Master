@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.1-flash-lite"
     xai_api_key: str = ""
 
+    # Finnhub (opcional para descubrimiento diario de noticias financieras)
+    finnhub_api_key: str = ""
+
     # Se usa model_config con SettingsConfigDict
     model_config = SettingsConfigDict(
         env_file=(_ROOT_DIR / ".env", ".env"),

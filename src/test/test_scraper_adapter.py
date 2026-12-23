@@ -155,3 +155,105 @@ async def test_scraper_producer_adapter_retry_success():
 def test_dependency_injection_scraper_client():
     client = get_scraper_client()
     assert isinstance(client, ScraperProducerAdapter)
+
+
+def test_scraper_task_dynamic_playwright_serialization():
+    task = ScraperTask(
+        url="https://www.benzinga.com/quote/JPM/news",
+        parser_type="dynamic_playwright",
+        selectors={"title": "h1", "body_text": "main"},
+        wait_until="domcontentloaded",
+        wait_for_selector="h1",
+        fixed_sleep_s=3.0,
+        timeout_ms=25000,
+        scroll_to_bottom=True,
+        click_selectors=["#accept-cookies"],
+    )
+    d = task.to_dict()
+    pc = d["parser_config"]
+    assert d["parser_type"] == "dynamic_playwright"
+    assert pc["wait_until"] == "domcontentloaded"
+    assert pc["wait_for_selector"] == "h1"
+    assert pc["fixed_sleep_s"] == 3.0
+    assert pc["timeout_ms"] == 25000
+    assert pc["scroll_to_bottom"] is True
+    assert pc["click_selectors"] == ["#accept-cookies"]
+
+
+@pytest.mark.asyncio
+async def test_scraper_producer_adapter_fast_batch_payload():
+    tasks = [ScraperTask(url=f"https://finance.yahoo.com/news/art-{i}.html") for i in range(2)]
+    adapter = ScraperProducerAdapter(base_url="https://mock-scraper.com")
+
+    mock_resp = AsyncMock()
+    mock_resp.status = 202
+    mock_resp.json = AsyncMock(
+        return_value={"job_id": "tfm-news-daily", "run_id": "news-20261214", "status": "accepted"}
+    )
+
+    mock_post_cm = MagicMock()
+    mock_post_cm.__aenter__ = AsyncMock(return_value=mock_resp)
+    mock_post_cm.__aexit__ = AsyncMock(return_value=None)
+
+    mock_session = MagicMock()
+    mock_session.post.return_value = mock_post_cm
+
+    mock_session_cm = MagicMock()
+    mock_session_cm.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session_cm.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("aiohttp.ClientSession", return_value=mock_session_cm):
+        res = await adapter.dispatch_tasks(
+            job_id="tfm-news-daily",
+            tasks=tasks,
+            run_id="news-20261214",
+            execution_mode="fast_batch",
+            deadline_seconds=210,
+        )
+
+    assert res["status"] == "SUCCESS"
+    assert res["run_id"] == "news-20261214"
+    assert res["run_ids"] == ["news-20261214"]
+    assert res["execution_mode"] == "fast_batch"
+    sent_payload = mock_session.post.call_args.kwargs["json"]
+    assert sent_payload["execution_mode"] == "fast_batch"
+    assert sent_payload["run_id"] == "news-20261214"
+    assert sent_payload["deadline_seconds"] == 210
+
+
+@pytest.mark.asyncio
+async def test_scraper_producer_adapter_get_and_wait_for_run():
+    adapter = ScraperProducerAdapter(base_url="https://mock-scraper.com")
+
+    resp_running = AsyncMock()
+    resp_running.status = 200
+    resp_running.json = AsyncMock(return_value={"run_id": "r1", "status": "RUNNING", "is_terminal": False})
+
+    resp_ready = AsyncMock()
+    resp_ready.status = 200
+    resp_ready.json = AsyncMock(
+        return_value={
+            "run_id": "r1",
+            "status": "PARTIAL_READY",
+            "is_terminal": True,
+            "storage": {"parquet_files": ["compacted-data/job_id=x/part.parquet"]},
+        }
+    )
+
+    cm1, cm2 = MagicMock(), MagicMock()
+    cm1.__aenter__, cm1.__aexit__ = AsyncMock(return_value=resp_running), AsyncMock(return_value=None)
+    cm2.__aenter__, cm2.__aexit__ = AsyncMock(return_value=resp_ready), AsyncMock(return_value=None)
+
+    mock_session = MagicMock()
+    mock_session.get.side_effect = [cm1, cm2]
+
+    mock_session_cm = MagicMock()
+    mock_session_cm.__aenter__ = AsyncMock(return_value=mock_session)
+    mock_session_cm.__aexit__ = AsyncMock(return_value=None)
+
+    with patch("aiohttp.ClientSession", return_value=mock_session_cm):
+        state = await adapter.wait_for_run("r1", poll_interval_s=0.01, max_wait_s=5.0)
+
+    assert state["status"] == "PARTIAL_READY"
+    assert state["is_terminal"] is True
+    assert mock_session.get.call_count == 2

@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import time
 import aiohttp
 from typing import Any
 
@@ -88,8 +89,8 @@ class ScraperProducerAdapter(BaseScraperClient):
                         f"HTTP {status_code} en lote {batch_idx}/{total_batches}: {resp_text}"
                     )
 
-                    # Si es error de cliente 4xx no reintentable (ej: 400 Bad Request o 401 Unauthorized), salir rápido
-                    if status_code in (400, 401, 403, 422):
+                    # Si es error de cliente 4xx no reintentable (400/401/403/409/422), salir rápido
+                    if status_code in (400, 401, 403, 409, 422):
                         logger.error(f"Fallo no recuperable en lote {batch_idx} ({last_error})")
                         raise last_error
 
@@ -114,22 +115,34 @@ class ScraperProducerAdapter(BaseScraperClient):
         tasks: list[ScraperTask],
         batch_size: int = 100,
         global_context: dict[str, Any] | None = None,
+        run_id: str | None = None,
+        execution_mode: str = "batch",
+        deadline_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Despacha un conjunto de tareas hacia la API Producer dividiéndolas en chunks con reintentos automáticos.
+
+        Soporta el modo híbrido `fast_batch` de WebScrapingDistributed v1.2.0 (`run_id` idempotente,
+        colas prioritarias y `deadline_seconds` con cierre parcial automático).
 
         Args:
             job_id: Identificador global del trabajo.
             tasks: Lista de tareas ScraperTask a procesar.
             batch_size: Tamaño de cada lote (por defecto 100).
             global_context: Metadatos compartidos opcionales.
+            run_id: Identificador único del run (si hay varios lotes se añade sufijo `-b{idx}`).
+            execution_mode: `"batch"` (por defecto) o `"fast_batch"`.
+            deadline_seconds: Límite SLA en segundos para `fast_batch` (30..3600).
 
         Returns:
-            dict[str, Any]: Resumen con métricas de envío y respuestas del servidor.
+            dict[str, Any]: Resumen con métricas de envío, `run_id(s)` y respuestas del servidor.
         """
         if not tasks:
             logger.warning(f"No se proporcionaron tareas para despachar en job_id='{job_id}'.")
             return {
                 "job_id": job_id,
+                "run_id": run_id,
+                "run_ids": [],
+                "execution_mode": execution_mode,
                 "status": "SKIPPED",
                 "total_tasks": 0,
                 "total_batches": 0,
@@ -149,18 +162,30 @@ class ScraperProducerAdapter(BaseScraperClient):
 
         logger.info(
             f"Despachando {len(tasks):,} tareas a [{endpoint_url}] en {total_batches} lotes "
-            f"(job_id='{job_id}', batch_size={batch_size})..."
+            f"(job_id='{job_id}', mode='{execution_mode}', batch_size={batch_size})..."
         )
 
         sent_count = 0
         batch_results: list[dict[str, Any]] = []
+        run_ids: list[str] = []
 
         async with aiohttp.ClientSession(timeout=self.timeout, headers=headers) as session:
             for idx, chunk in enumerate(chunks, start=1):
+                batch_run_id = (
+                    (f"{run_id}-b{idx}" if total_batches > 1 else run_id)
+                    if run_id
+                    else None
+                )
                 payload: dict[str, Any] = {
                     "job_id": job_id,
                     "tasks": chunk,
                 }
+                if execution_mode != "batch":
+                    payload["execution_mode"] = execution_mode
+                if batch_run_id:
+                    payload["run_id"] = batch_run_id
+                if deadline_seconds is not None:
+                    payload["deadline_seconds"] = deadline_seconds
                 if global_context:
                     payload["context"] = global_context
 
@@ -177,17 +202,73 @@ class ScraperProducerAdapter(BaseScraperClient):
                 )
                 sent_count += len(chunk)
                 batch_results.append(batch_res)
+                returned_run_id = batch_res.get("response", {}).get("run_id") or batch_run_id
+                if returned_run_id:
+                    run_ids.append(str(returned_run_id))
 
         logger.info(
             f"Despacho completado con éxito: {sent_count:,}/{len(tasks):,} tareas aceptadas "
-            f"en {total_batches} lotes."
+            f"en {total_batches} lotes (run_ids={run_ids})."
         )
 
         return {
             "job_id": job_id,
+            "run_id": run_ids[0] if len(run_ids) == 1 else run_id,
+            "run_ids": run_ids,
+            "execution_mode": execution_mode,
             "status": "SUCCESS",
             "total_tasks": len(tasks),
             "total_batches": total_batches,
             "accepted_tasks": sent_count,
             "batches": batch_results,
         }
+
+    async def get_run_status(self, run_id: str) -> dict[str, Any]:
+        """Consulta el estado detallado de un run concreto en `GET /v1/scraping/runs/{run_id}`."""
+        endpoint_url = f"{self.base_url}/v1/scraping/runs/{run_id}"
+        headers = self._get_headers()
+        async with aiohttp.ClientSession(timeout=self.timeout, headers=headers) as session:
+            async with session.get(endpoint_url) as response:
+                if response.status == 200:
+                    return await response.json()
+                resp_text = await response.text()
+                raise RuntimeError(
+                    f"HTTP {response.status} al consultar run '{run_id}': {resp_text}"
+                )
+
+    async def list_job_runs(self, job_id: str, limit: int = 20) -> dict[str, Any]:
+        """Lista los runs históricos y activos de un `job_id` en `GET /v1/scraping/jobs/{job_id}/runs`."""
+        endpoint_url = f"{self.base_url}/v1/scraping/jobs/{job_id}/runs"
+        headers = self._get_headers()
+        async with aiohttp.ClientSession(timeout=self.timeout, headers=headers) as session:
+            async with session.get(endpoint_url, params={"limit": limit}) as response:
+                if response.status == 200:
+                    return await response.json()
+                resp_text = await response.text()
+                raise RuntimeError(
+                    f"HTTP {response.status} al listar runs de job '{job_id}': {resp_text}"
+                )
+
+    async def wait_for_run(
+        self,
+        run_id: str,
+        poll_interval_s: float = 5.0,
+        max_wait_s: float = 300.0,
+    ) -> dict[str, Any]:
+        """Espera hasta que el `run_id` alcance un estado terminal (`READY`, `PARTIAL_READY`, `COMPLETED`, `FAILED`)."""
+        t0 = time.monotonic()
+        while True:
+            state = await self.get_run_status(run_id)
+            if state.get("is_terminal"):
+                logger.info(
+                    f"Run '{run_id}' alcanzó estado terminal: {state.get('status')} "
+                    f"(en {time.monotonic() - t0:.1f}s)."
+                )
+                return state
+            elapsed = time.monotonic() - t0
+            if elapsed >= max_wait_s:
+                raise TimeoutError(
+                    f"Run '{run_id}' no alcanzó estado terminal tras {max_wait_s:.1f}s "
+                    f"(último estado: {state.get('status')})."
+                )
+            await asyncio.sleep(min(poll_interval_s, max(0.1, max_wait_s - elapsed)))
