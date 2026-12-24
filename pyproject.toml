@@ -17,6 +17,8 @@ dependencies = [
     "sentence-transformers>=6.2.0",
     "transformers>=5.22.1",
     "torch>=2.15.0",
+    "scikit-learn>=1.9.1",
+    "scipy>=1.18.1",
 ]
 
 
@@ -45,8 +47,10 @@ packages = [
     "src/articulos",
     "src/config",
     "src/dependencies",
+    "src/gold",
     "src/infrastructure",
     "src/mercado",
+    "src/modelos",
     "src/sec",
     "src/shared",
 ]

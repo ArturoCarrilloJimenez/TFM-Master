@@ -10,9 +10,8 @@ Documento de referencia para compartir y alinear el diseño técnico, la estruct
 
 * **Producto final:** **Copiloto Pre-Mercado** (panel de riesgo diario + explicabilidad por catalizador).
 * **Target único (ya implementado en Gold):** `target_overnight_gap` $= \ln(\text{adj\_open}_t / \text{adj\_close}_{t-1})$, cierre de ayer (`16:00 ET`) $\rightarrow$ apertura de hoy (`09:30 ET`).
-* **Salida del modelo:** Banda cuantílica **`[q10, q50, q90]`** (túnel de confianza empírica del **80 %** + mediana central):
+* **Salida del modelo:** Banda cuantílica **`[q10, q90]`** (túnel de confianza empírica del **80 %** enfocado exclusivamente en las colas):
   * `q10`: cota bajista (proxy de *Value-at-Risk* de apertura al 90 %).
-  * `q50`: tendencia central robusta.
   * `q90`: cota alcista.
   * `ancho = q90 - q10`: termómetro dinámico de incertidumbre/volatilidad.
 * **Catálogo de modelos a evaluar:** Las **6 familias + 2 benchmarks econométricos** definidos en [`src/notebooks/modelos/README.md`](../src/notebooks/modelos/README.md).
@@ -65,11 +64,11 @@ flowchart LR
 
 | Archivo | Responsabilidad única | Contenido concreto (clases / funciones clave) |
 | :--- | :--- | :--- |
-| **`base.py`** | **Contrato único de modelos** | • `QUANTILES = (0.10, 0.50, 0.90)` (configurable).<br>• Clase abstracta `BaseQuantileModel(ABC)` con `name`, `family`, `fit(X_train, y_train, meta_train=None)` y `predict_quantiles(X, meta=None) -> pd.DataFrame` (columnas `q10`, `q50`, `q90`).<br>• Validación de salida (sin `NaN`, verificación de cruces `q10 <= q50 <= q90`). |
+| **`base.py`** | **Contrato único de modelos** | • `DEFAULT_QUANTILES = (0.10, 0.90)` (configurable).<br>• Clase abstracta `BaseQuantileModel(ABC)` con `name`, `family`, `fit(X_train, y_train, meta_train=None)` y `predict_quantiles(X, meta=None) -> pd.DataFrame` (columnas `q10`, `q90`).<br>• Validación de salida (sin `NaN`, verificación de cruces `q10 <= q90`). |
 | **`dataset.py`** | **Datos, bloques de ablación, *splits* y Boruta** | • `cargar_gold()`: envuelve `cargar_parquet_local_o_r2` y separa claves (`session_date`, `ticker`), target (`target_overnight_gap`) y features.<br>• **Constantes de bloques de ablación:** `FEATURES_SOLO_PRECIO`, `FEATURES_MERCADO_MACRO` (sin NLP), `FEATURES_HIBRIDO_PRODUCCION` (sin `news_sent_date_only_t0`) y `FEATURES_HIBRIDO_FULL`.<br>• `generar_splits_walk_forward(df)`: ventana expansiva fija (`2010–2018` $\rightarrow$ `2019`, ..., `2010–2022` $\rightarrow$ `2023`; 5 folds anuales OOS).<br>• `ejecutar_boruta_train_inicial(df)`: ejecuta Boruta **congelado únicamente en `2010–2018`** y guarda la lista fija de `15–25` features en JSON (cero *selection leakage*). |
 | **`metrics.py`** | **Evaluación cuantílica y estratificada** | • `pinball_loss(y, y_hat, alpha)` por cuantil y media.<br>• `winkler_score(y, q10, q90, alpha=0.20)` (premia túneles estrechos bien calibrados).<br>• `empirical_coverage(y, q10, q90)` (objetivo `80 %`) y `crossing_rate(q10, q90)`.<br>• `evaluar_estratificado(df_oof)`: calcula métricas en **Global**, **Días con Evento** (`earnings`, `8-K`, `CPI`, `FOMC`, `VIX > 25`), **por Banco** (auditoría de sesgo) y **por Año/Régimen** (`2019–2023`).<br>• `bootstrap_ci_diferencia(oof_a, oof_b)`: intervalo de confianza 95 % para probar si un modelo mejora significativamente a otro. |
-| **`runner.py`** | **Orquestador de experimentos y persistencia** | • `ejecutar_walk_forward(model_factory, df_gold, feature_cols, experiment_id)`: recorre los 5 folds, entrena, predice, cronometra tiempos de *fit/predict* y consolida el DataFrame OOS (`session_date, ticker, fold, y_true, q10, q50, q90`).<br>• Guarda automáticamente `models/oof/<experiment_id>.parquet` y `models/metrics/<experiment_id>.json` en local y Cloudflare R2 reutilizando `get_compactor()` y `get_storage_repository()`.<br>• `cargar_tabla_comparativa()`: lee todos los `metrics/*.json` y devuelve el ranking global unificado. |
-| **`postprocess.py`** | **Capa de producto del Copiloto Pre-Mercado** | • **Calibración CQR opcional** (*Conformalized Quantile Regression*): ajuste post-hoc ligero si el modelo campeón se desvía del 80 % empírico.<br>• **TreeSHAP agrupado por pilar:** suma las contribuciones SHAP en los 4 bloques comprensibles para el usuario (**Mercado**, **Macro**, **Prensa**, **SEC**) + Top-3 factores del día.<br>• **Risk Overlay electoral (ADR-MACRO-03):** regla determinista para `tau ∈ [+1, +2]` de elecciones presidenciales (`2024, 2028...`) que emite alerta de riesgo extremo y ensancha simétricamente `[q10, q90]` sin alterar `q50`. |
+| **`runner.py`** | **Orquestador de experimentos y persistencia** | • `ejecutar_walk_forward(model_factory, df_gold, feature_cols, experiment_id)`: recorre los 5 folds, entrena, predice, cronometra tiempos de *fit/predict* y consolida el DataFrame OOS (`session_date, ticker, fold, y_true, q10, q90`).<br>• Guarda automáticamente `models/oof/<experiment_id>.parquet` y `models/metrics/<experiment_id>.json` en local y Cloudflare R2 reutilizando `get_compactor()` y `get_storage_repository()`.<br>• `cargar_tabla_comparativa()`: lee todos los `metrics/*.json` y devuelve el ranking global unificado. |
+| **`postprocess.py`** | **Capa de producto del Copiloto Pre-Mercado** | • **Calibración CQR opcional** (*Conformalized Quantile Regression*): ajuste post-hoc ligero si el modelo campeón se desvía del 80 % empírico.<br>• **TreeSHAP agrupado por pilar:** suma las contribuciones SHAP en los 4 bloques comprensibles para el usuario (**Mercado**, **Macro**, **Prensa**, **SEC**) + Top-3 factores del día.<br>• **Risk Overlay electoral (ADR-MACRO-03):** regla determinista para `tau ∈ [+1, +2]` de elecciones presidenciales (`2024, 2028...`) que emite alerta de riesgo extremo y ensancha simétricamente `[q10, q90]` alrededor de su centro. |
 
 ### 4.2 Adaptadores por Familia (`src/modelos/adapters/` — 1 archivo por familia)
 
@@ -115,7 +114,7 @@ CAPA 1: Experimentación (Notebooks 00–04)
   ├── Ranking comparativo automático (Pinball Loss, Winkler Score, Cobertura 80 %, Tiempo)
   ├── Curvas de calibración por régimen (2019 calma, 2020 COVID, 2022 inflación, 2023 SVB)
   ├── Gráficos de ablación (Precio vs. +Macro vs. +NLP/SEC) en Global vs. Días con Evento
-  └── Fan charts de túnel [q10, q50, q90] vs. salto real por banco
+  └── Fan charts de túnel [q10, q90] vs. salto real por banco
 
 CAPA 2: Memoria del TFM (docs/memoria/figures/)
   ├── Exportación directa en .pdf y .png desde 04_comparativa_y_copiloto.ipynb
@@ -126,7 +125,7 @@ CAPA 3: Producto Final — App Copiloto Pre-Mercado (Fase 4)
   ├── Backend FastAPI: carga el modelo campeón + postprocess.py y expone /predict/premarket
   └── Dashboard interactivo (Streamlit o frontend web ligero):
        • Semáforo diario de riesgo de los 6 bancos a las 09:00 ET
-       • Banda esperada [q10, q50, q90] y ancho del túnel frente a la media histórica
+       • Banda esperada [q10, q90] y ancho del túnel frente a la media histórica
        • Barras de explicación SHAP agrupadas por pilar (Mercado / Macro / Prensa / SEC)
        • Alerta explícita de Risk Overlay cuando aplica (ej. post-elecciones presidenciales)
 ```
