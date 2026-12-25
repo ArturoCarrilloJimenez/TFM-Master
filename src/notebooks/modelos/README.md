@@ -229,3 +229,71 @@ Los modelos econométricos de volatilidad no utilizan noticias, ni informes SEC,
 | **5. Deep Learning Tabular** | `Tabular ResNet / MLP`, `FT-Transformer` | `TabNet` | `TabPFN v2` |
 | **6. Deep Learning Secuencial** | `GRU / LSTM híbrida` (atómicas + $t_0$) | `TFT` | — |
 | **Benchmark Econométrico** | `GJR-GARCH (Student-t)`, `HAR-RV Cuantílico` | `CAViaR` | `EGARCH` |
+
+---
+
+## 5. Marco de Evaluación y Métricas Cuantílicas (`[q10, q90]`)
+
+Para que todos los experimentos del equipo sean 100 % comparables y defendibles ante un tribunal, **estandarizamos la evaluación exclusivamente en el túnel de colas `[q10, q90]`** (intervalo empírico del 80 %).
+
+### 5.1 Decisiones metodológicas clave (en lenguaje natural)
+
+* **¿Por qué solo `[q10, q90]` y no `q50`?** En retornos diarios de apertura (*overnight gap*), la mediana condicional `q50` está prácticamente pegada a `0` (ruido blanco). Mezclar `q50` en la media de *Pinball* diluye lo que realmente importa (el riesgo de cola) y añade ~33 % de cómputo extra en modelos que entrenan un estimador por cuantil.
+* **¿Por qué se expresan los errores en `bps` y no en `%`?** `1 % = 100 bps` (*basis points*, `1 bps = 0,01 % = 0,0001`). En finanzas se usa por dos motivos:
+  1. Evita la confusión entre *cambio relativo en %* y *puntos porcentuales* ("bajó `7 bps`" es 100 % inequívoco).
+  2. Los errores diarios son muy pequeños (`0,00226` = `22,6 bps`), mucho más legibles sin ceros delante.
+* **¿Qué métricas se descartan explícitamente?**
+  * **`MAPE / sMAPE`:** error matemático grave sobre retornos que cruzan `0,0` (dividir entre `~0` dispara el error a infinito).
+  * **`MAE / RMSE / Directional Accuracy` en el cuadro principal:** requieren una predicción puntual optimizada (`q50`); usar el punto medio `(q10 + q90)/2` en distribuciones asimétricas no equivale a la mediana ni a la esperanza.
+  * **`Interval Score` y `Hit Rate`:** son sinónimos exactos de **`Winkler 80`** y **`Coverage 80 %`**.
+
+### 5.2 Catálogo de métricas (5 bloques)
+
+#### Bloque 1 — Rendimiento predictivo
+| Métrica | Cabecera en tablas | Qué mide (lenguaje cotidiano) | Qué aporta | Objetivo |
+| :--- | :--- | :--- | :--- | :---: |
+| **`Pinball q10`** | `Pinball q10 (error suelo, bps ↓)` | Error asimétrico del borde bajista: castiga **9×** más si el precio cae por debajo de `q10` que si queda por encima. | Detecta si el modelo falla más en las **caídas**. | Más bajo |
+| **`Pinball q90`** | `Pinball q90 (error techo, bps ↓)` | Espejo en el borde alcista: castiga **9×** más si el precio supera `q90`. | Detecta si falla más en las **subidas**. | Más bajo |
+| **`Pinball colas`** | `Pinball colas (media, bps ↓)` | Media simple `(Pinball q10 + Pinball q90) / 2`. | Resumen de precisión en ambas colas. | Más bajo |
+| **`Winkler 80`** | `Winkler (rango+multa, bps ↓)` | **Nota global del túnel:** suma el ancho `(q90 - q10)` más una **multa `×10`** por lo que se salga el precio real. Con `[q10, q90]` se cumple exactamente **`Winkler 80 = 20 × Pinball colas`**. | Premia túneles **estrechos pero bien calibrados** (impide hacer trampa con bandas gigantes). | **Más bajo** |
+
+#### Bloque 2 — Calibración del intervalo
+| Métrica | Cabecera en tablas | Qué mide (lenguaje cotidiano) | Qué aporta | Objetivo |
+| :--- | :--- | :--- | :--- | :---: |
+| **`Coverage 80 %`** | `Cov 80% (dentro ≈80%)` | `%` de mañanas en las que el salto real cayó **dentro** de `[q10, q90]`. | Comprueba si el túnel del 80 % cumple su promesa. | **`≈ 80 %`** |
+| **`Tail Low %`** | `Tail Low (bajo suelo ≈10%)` | `%` de mañanas en las que el salto rompió **por debajo** de `q10`. | Distingue si una descalibración viene de subestimar **caídas** (riesgo bajista). | **`≈ 10 %`** |
+| **`Tail High %`** | `Tail High (sobre techo ≈10%)` | `%` de mañanas en las que el salto rompió **por encima** de `q90`. | Distingue si la descalibración viene de subestimar **subidas** (sesgo asimétrico). | **`≈ 10 %`** |
+| **`Cal Error`** | `Cal Err (desvío pp ≈0)` | `Coverage 80 % - 80,0` en puntos porcentuales. | Lectura directa del déficit (`-`) o exceso (`+`) de cobertura. | **`≈ 0 pp`** |
+| **`Crossing %`** | `Cross (cruces =0%)` | `%` de días donde el modelo predice un absurdo (`q10 > q90`). | Control de coherencia estructural. | **`0 %`** |
+
+#### Bloque 3 — Calidad del túnel y riesgo de cola
+| Métrica | Cabecera en tablas | Qué mide (lenguaje cotidiano) | Qué aporta | Objetivo |
+| :--- | :--- | :--- | :--- | :---: |
+| **`Width Mean / Med`** | `Width Med (ancho normal %)` | Media y **mediana** de `(q90 - q10)` en `%`. | La mediana muestra el tamaño del túnel en un **día normal**, sin que marzo 2020 distorsione el promedio. | Menor a igual `Cov` |
+| **`Width P90`** | `Width P90 (ancho crisis %)` | Percentil 90 de la anchura `(q90 - q10)`. | Muestra cuánto **abre el túnel en crisis** (delata si un modelo basado en árboles se queda "plano"). | Dinámico |
+| **`Mean Lower Exceedance`** | `Low Exc (exceso caída, bps ↓)` | Cuando el precio rompe por debajo de `q10`, **cuánto se pasa de media** (`E[q10 - y \| y < q10]`). | Mide la **severidad del susto bajista** cuando falla el suelo. | Más bajo |
+| **`Mean Upper Exceedance`** | `High Exc (exceso subida, bps ↓)` | Cuando el precio rompe por encima de `q90`, **cuánto se pasa de media** (`E[y - q90 \| y > q90]`). | Mide la **severidad del susto alcista** cuando falla el techo. | Más bajo |
+
+#### Bloque 4 — Valor añadido y utilidad práctica
+| Métrica | Cabecera en tablas | Qué mide (lenguaje cotidiano) | Qué aporta | Objetivo |
+| :--- | :--- | :--- | :--- | :---: |
+| **`Winkler Skill`** | `Skill (% mejora vs base ↑)` | `1 - (Winkler_modelo / Winkler_benchmark)` en `%` (equivalente a `Pinball Skill`). | Responde en una cifra **cuánto valor aporta** el modelo frente al baseline empírico, `HAR-RV` o `QuantileLinear L1`. | **`> 0 %`** |
+| **`Conditional Coverage by Width`** | Tabla por tramos de anchura | Frecuencia y cobertura real separadas por tamaño del túnel (`<1 %`, `1–2 %`, `2–3 %`, `>3 %`). | Verifica si el modelo mantiene ~80 % tanto cuando promete un día tranquilo (`<1 %`) como cuando avisa de tormenta (`>3 %`). | Estable ~80 % |
+
+#### Bloque 5 — Robustez estadística y segmentación
+* **Significancia en panel (*Block Bootstrap* agrupado por fecha):** como los 6 bancos están correlacionados ($\rho \approx 0,80$), se remuestrean **días completos** (manteniendo los 6 bancos juntos) para calcular el IC 95 % de la mejora en `Winkler` y `Skill` frente a los benchmarks.
+* **Tests formales de cobertura:**
+  * **Test de Kupiec (POF):** contrasta si la frecuencia de rupturas es estadísticamente compatible con el 20 % (o 10 % por cola).
+  * **Test de Christoffersen (Independencia):** detecta si las rupturas se **agrupan en rachas** durante varios días seguidos de crisis (aunque la media global parezca buena).
+* **Matriz `6 Bancos × 5 Regímenes`:** cruza cada banco (`JPM`, `BAC`, `WFC`, `C`, `GS`, `MS`) con `Global`, `Días con Evento`, `Sin Evento`, `Earnings` y `VIX > 25`, reportando siempre **`n`** y el **IC 95 % (Wilson)** de cobertura (imprescindible en celdas pequeñas como *Earnings*, con ~20 observaciones por banco).
+
+### 5.3 Metas orientativas de referencia para el modelo campeón del TFM
+
+| Métrica | Meta orientativa |
+| :--- | :---: |
+| **`Coverage 80 %` global** | `78 % – 82 %` |
+| **`Tail Low %` y `Tail High %`** | `9 % – 11 %` cada cola (simetría de riesgo) |
+| **`Crossing %`** | `0,0 %` |
+| **`Winkler Skill`** | Positivo y estadísticamente significativo frente a Empírico y `HAR-RV` |
+| **Ablación textual (`+Prensa` / `+SEC`)** | Mejora medible en `Días con Evento` y `Earnings` frente a `Mercado + Macro` |
+
