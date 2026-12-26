@@ -74,12 +74,13 @@ Este documento recoge la **especificación definitiva** de la Capa Gold del proy
 
 ![Impacto Temporal Empírico de Artículos de Prensa](../../../img/impacto_temporal_articulos.png)
 
+* **Corrección Point-in-Time `ADR-NEWS-06` (`2026-12-26`):** `207` noticias con marca editorial sintética `00:00:xx` / `00:01:00 ET` en sesiones NYSE pasaron de `premarket` a `date_only` (`has_exact_time`: `True 11.450 → 11.243`, `False 15.900 → 16.107`; `premarket 3.409 → 3.202`). Las `54` de fines de semana/festivos se conservan. Las cifras de abajo son las **vigentes** (Silver `SHA-256 015dcb66…`, Gold `4bbdd7f8…`); entre paréntesis, el valor histórico previo (misma metodología: `merge` por `effective_session`, spread = media de `log_ret_1d` con `sentiment_score > 0,15` menos `< -0,15`).
 * **Separación obligatoria por canal horario:**
-  * **`premarket` (hoy):** **`+196,2 bps`** en `t+0` (`1.31×` vol, `1.54×` gap) y reversión `-29,4 bps` en `t+1`.
-  * **`afterhours` (ayer $\rightarrow$ hoy):** **`+31,2 bps`** en `t+0` (`1.23×` vol).
-  * **`date_only` (ayer $\rightarrow$ hoy, *Zero Leakage*):** **`+22,1 bps`** en `t+0`, absorbido en `t+1`.
+  * **`premarket` (hoy):** **`+217,0 bps`** en `t+0` (histórico `+196,2`, `Δ = +20,8`; `1.34×` vol, `1.60×` gap) y reversión `-21,5 bps` en `t+1` (histórico `-29,4`).
+  * **`afterhours` (ayer $\rightarrow$ hoy):** **`+31,2 bps`** en `t+0` (`1.23×` vol), sin cambios.
+  * **`date_only` (ayer $\rightarrow$ hoy, *Zero Leakage*):** **`+17,7 bps`** en `t+0` (histórico `+22,1`, `Δ = -4,4`), absorbido en `t+1`.
   * **`intraday` (ayer $\rightarrow$ hoy):** **`-18,9 bps`** en `t+0` (ya descontado en sesión previa $\rightarrow$ reversión).
-  * Separar los 3 canales evita que el impulso `overnight` (`+196 bps`) se cancele con la reversión `intraday` (`-19 bps`) y mantiene la paridad *train–serving*: `news_sent_date_only_t0` es **exclusiva de entrenamiento** (cubre el histórico sin hora exacta, clave en `2021–2022`), mientras que en producción YFinance/Benzinga llegan 100 % con marca horaria exacta.
+  * Separar los 3 canales evita que el impulso `overnight` (`+217 bps`; histórico `+196`) se cancele con la reversión `intraday` (`-19 bps`) y mantiene la paridad *train–serving*: `news_sent_date_only_t0` es **exclusiva de entrenamiento** (cubre el histórico sin hora exacta, clave en `2021–2022`), mientras que en producción YFinance/Benzinga llegan 100 % con marca horaria exacta.
 * **Fines de semana y festivos:** todo lo publicado entre viernes `16:00 ET` y lunes `09:30 ET` es 100 % fresco y se acumula en `news_sent_overnight_t0` del lunes.
 * **Volumen normalizado por banco:** días con `4+` noticias elevan la volatilidad a `1.18×` (`1.32×` gap). Se usa `news_rel_vol_20d` sobre sesiones NYSE (no `count` bruto, evitando *ticker leakage*).
 
@@ -87,9 +88,9 @@ Este documento recoge la **especificación definitiva** de la Capa Gold del proy
 
 | # | Variable Gold | Tipo | Definición exacta (*Zero Data & Ticker Leakage*) | Rol en $[y_{0.10}, y_{0.90}]$ |
 | :---: | :--- | :---: | :--- | :--- |
-| 1 | **`news_sent_overnight_t0`** | `float` | Sentimiento medio fresco (`premarket` hoy + `afterhours` ayer + fines de semana/festivos); `NaN` si vacío. *(Train + Prod)*. | Impulso puro sin descontar (`+196 / +31 bps`). |
+| 1 | **`news_sent_overnight_t0`** | `float` | Sentimiento medio fresco (`premarket` hoy + `afterhours` ayer + fines de semana/festivos); `NaN` si vacío. *(Train + Prod)*. | Impulso puro sin descontar (`+217 / +31 bps`; histórico `+196 / +31`). |
 | 2 | **`news_sent_intraday_prev_t0`** | `float` | Sentimiento medio de noticias con hora exacta en sesión regular previa (`<= 16:00 ET`); `NaN` si vacío. *(Train + Prod)*. | Captura la reversión limpia post-`intraday` (`-18,9 bps`). |
-| 3 | **`news_sent_date_only_t0`** | `float` | Sentimiento medio de noticias históricas sin hora (`has_exact_time == False`) desplazadas a `t+1`; `NaN` si vacío. *(**Solo train**)*. | Señal histórica (`+22,1 bps`, clave en `2021–2022`) sin contaminar canales productivos. |
+| 3 | **`news_sent_date_only_t0`** | `float` | Sentimiento medio de noticias históricas sin hora (`has_exact_time == False`) desplazadas a `t+1`; `NaN` si vacío. *(**Solo train**)*. | Señal histórica (`+17,7 bps`; histórico `+22,1`; clave en `2021–2022`) sin contaminar canales productivos. |
 | 4 | **`news_sent_decay_3d`** | `float` | EMA (`halflife = 3` sesiones NYSE) sobre sesiones previas (`<= t-1`, rellenando días silenciosos con `0.0` antes de la EMA para decaimiento real). | Arrastre de los últimos 3 días sin pisar `t0`. |
 | 5 | **`news_sent_max_t0`** | `float` | Máximo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si vacío. | Pico alcista extremo para $q_{0.90}$. |
 | 6 | **`news_sent_min_t0`** | `float` | Mínimo `sentiment_score` en `t0` (`[-1, +1]`); `NaN` si vacío. | Pico bajista extremo para $q_{0.10}$ (`max - min` = tensión). |
