@@ -25,7 +25,7 @@ No se reescribe nada de infraestructura ni de ingesta. El módulo de modelado se
 
 | Componente existente | Ruta | Uso en la Fase de Modelado |
 | :--- | :--- | :--- |
-| **Matriz Gold** (`21.132 × 52`) | `src/gold/etl_gold.py` | Dataset único e inmutable (`gold/market_sentiment_2010_2023.parquet`). |
+| **Matriz Gold** (`21.132 × 55`: 2 claves + target + 52 features) | `src/gold/etl_gold.py` | Dataset único (`gold/market_sentiment_2010_2023.parquet`), versión vigente `SHA-256 4bbdd7f8…` (`ADR-NEWS-06`, `2026-12-26`); verificable con `expected_sha256` en `src/shared/parquet_cache.py`. |
 | **Caché Parquet local / R2** | `src/shared/parquet_cache.py` | Lectura transparente de Gold y de predicciones *out-of-sample* (`oof_*.parquet`). |
 | **Storage S3/R2 + Compactador** | `src/dependencies/dependencies.py` | `get_storage_repository()` y `get_compactor()` para subir/descargar artefactos sin `boto3` suelto. |
 | **Estilo visual de publicación** | `src/shared/plot_style.py` | Gráficas homogéneas listas para la memoria LaTeX (`docs/memoria/figures/`). |
@@ -100,7 +100,7 @@ Los notebooks **no contienen lógica de entrenamiento ni fórmulas de métricas*
 
 | Entorno | Qué corre aquí | Por qué |
 | :--- | :--- | :--- |
-| **Local (CPU + `uv`)** | Núcleo `src/modelos/`, tests (`pytest`), Boruta, Econometría, Lineales/GAM, **GBDT** (`LightGBM`, `XGBoost`, `CatBoost`), Probabilísticos y Bosques. | El panel Gold tiene `21.132 × 49` filas: un *Walk-Forward* de 5 folds en GBDT tarda **segundos** en CPU local, con depuración inmediata y cero fricción. |
+| **Local (CPU + `uv`)** | Núcleo `src/modelos/`, tests (`pytest`), Boruta, Econometría, Lineales/GAM, **GBDT** (`LightGBM`, `XGBoost`, `CatBoost`), Probabilísticos y Bosques. | El panel Gold tiene `21.132` filas × `52` features: un *Walk-Forward* de 5 folds en GBDT tarda **segundos** en CPU local, con depuración inmediata y cero fricción. |
 | **Google Colab (GPU T4)** | Familia 5 (`Tabular ResNet`, `FT-Transformer`) y Familia 6 (`GRU/LSTM híbrida`). | Acelera el entrenamiento PyTorch en GPU gratuita sin saturar el equipo local. Lee `gold/market_sentiment_2010_2023.parquet` de R2 y sube sus `oof_*.parquet` y `metrics_*.json` al mismo bucket. |
 | **Cloudflare R2 (Data Lake)** | Almacenamiento único de artefactos entre Local, Colab y Producción. | Evita pasar archivos a mano entre Felipe, Arturo y Colab:<br>• `models/config/boruta_features.json`<br>• `models/oof/<experiment_id>.parquet`<br>• `models/metrics/<experiment_id>.json`<br>• `models/artifacts/<campeon>/` (modelo entrenado + metadatos) |
 

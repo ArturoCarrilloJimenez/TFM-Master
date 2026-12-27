@@ -5,6 +5,9 @@ import pytest
 
 from infrastructure.compaction.parquet import ParquetCompactor
 from shared.parquet_cache import (
+    CANONICAL_GOLD_SHA256,
+    CANONICAL_SILVER_ARTICULOS_SHA256,
+    calcular_sha256_bytes,
     cargar_parquet_cache,
     cargar_parquet_local_o_r2,
     guardar_parquet_cache,
@@ -73,3 +76,85 @@ async def test_guardar_parquet_local_y_r2_cierra_repo_ante_error(tmp_path):
             await guardar_parquet_local_y_r2([{"a": 1}], tmp_path / "out.parquet", "k.parquet")
 
     mock_repo.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_cargar_parquet_local_o_r2_expected_sha256_local_valido_evita_r2(tmp_path):
+    """Cuando el archivo local coincide con `expected_sha256`, no realiza ninguna consulta a R2."""
+    compactor = ParquetCompactor()
+    rows = [{"session_date": "2023-01-03", "ticker": "JPM"}]
+    raw_bytes = compactor.compact(rows)
+    valid_sha = calcular_sha256_bytes(raw_bytes)
+
+    local_path = tmp_path / "gold.parquet"
+    local_path.write_bytes(raw_bytes)
+    mock_repo = MagicMock()
+    mock_repo.get = AsyncMock()
+    mock_repo.close = AsyncMock()
+
+    with patch("shared.parquet_cache.get_compactor", return_value=compactor), \
+         patch("shared.parquet_cache.get_storage_repository", return_value=mock_repo):
+        loaded = await cargar_parquet_local_o_r2(
+            local_path,
+            "gold/market_sentiment_2010_2023.parquet",
+            nombre="Capa Gold",
+            expected_sha256=valid_sha.upper(),
+        )
+    assert loaded == rows
+    mock_repo.get.assert_not_awaited()
+    mock_repo.close.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cargar_parquet_local_o_r2_expected_sha256_local_obsoleto_falla_sin_sobrescribir(tmp_path):
+    """Ante caché local obsoleta lanza `ValueError` explícito sin consultar R2 ni sobrescribir el archivo local."""
+    compactor = ParquetCompactor()
+    stale_bytes = compactor.compact([{"v": 1}])
+    fresh_bytes = compactor.compact([{"v": 2}])
+    fresh_sha = calcular_sha256_bytes(fresh_bytes)
+
+    local_path = tmp_path / "stale_gold.parquet"
+    local_path.write_bytes(stale_bytes)
+    mock_repo = MagicMock()
+    mock_repo.get = AsyncMock(return_value=fresh_bytes)
+    mock_repo.close = AsyncMock()
+
+    with patch("shared.parquet_cache.get_compactor", return_value=compactor), \
+         patch("shared.parquet_cache.get_storage_repository", return_value=mock_repo):
+        with pytest.raises(ValueError, match="Caché local obsoleta o discrepante"):
+            await cargar_parquet_local_o_r2(
+                local_path,
+                "gold/market_sentiment_2010_2023.parquet",
+                nombre="Capa Gold",
+                expected_sha256=fresh_sha,
+            )
+
+    assert local_path.read_bytes() == stale_bytes
+    mock_repo.get.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_cargar_parquet_local_o_r2_expected_sha256_remoto_discrepante_no_escribe_local(tmp_path):
+    """Si falta en local y el objeto remoto en R2 no coincide con `expected_sha256`, falla sin persistir en disco."""
+    compactor = ParquetCompactor()
+    remote_bytes = compactor.compact([{"v": "wrong_remote"}])
+    other_sha = "a" * 64
+    local_path = tmp_path / "missing_gold.parquet"
+
+    mock_repo = MagicMock()
+    mock_repo.get = AsyncMock(return_value=remote_bytes)
+    mock_repo.close = AsyncMock()
+
+    with patch("shared.parquet_cache.get_compactor", return_value=compactor), \
+         patch("shared.parquet_cache.get_storage_repository", return_value=mock_repo):
+        with pytest.raises(ValueError, match="Objeto remoto discrepante en R2"):
+            await cargar_parquet_local_o_r2(
+                local_path,
+                "gold/market_sentiment_2010_2023.parquet",
+                nombre="Capa Gold",
+                expected_sha256=other_sha,
+            )
+
+    assert not local_path.exists()
+    mock_repo.close.assert_awaited_once()
+    assert len(CANONICAL_GOLD_SHA256) == 64 and len(CANONICAL_SILVER_ARTICULOS_SHA256) == 64
