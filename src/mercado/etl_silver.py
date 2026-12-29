@@ -619,8 +619,10 @@ class MercadoSilverETL:
 async def run_silver_pipeline(
     stocks_bronze_key: str = DEFAULT_STOCKS_S3_KEY,
     macro_bronze_key: str = DEFAULT_MACRO_S3_KEY,
+    alfred_bronze_key: str = DEFAULT_ALFRED_S3_KEY,
     stocks_silver_key: str = DEFAULT_SILVER_STOCKS_S3_KEY,
     macro_silver_key: str = DEFAULT_SILVER_MACRO_S3_KEY,
+    alfred_silver_key: str = DEFAULT_SILVER_ALFRED_S3_KEY,
     dry_run: bool = False,
     save_local: bool = True,
 ) -> dict[str, dict[str, Any]]:
@@ -630,8 +632,10 @@ async def run_silver_pipeline(
         return await etl.ejecutar(
             stocks_bronze_key=stocks_bronze_key,
             macro_bronze_key=macro_bronze_key,
+            alfred_bronze_key=alfred_bronze_key,
             stocks_silver_key=stocks_silver_key,
             macro_silver_key=macro_silver_key,
+            alfred_silver_key=alfred_silver_key,
             stocks_local_path=DEFAULT_SILVER_STOCKS_LOCAL_PATH if save_local else None,
             macro_local_path=DEFAULT_SILVER_MACRO_LOCAL_PATH if save_local else None,
             alfred_local_path=DEFAULT_SILVER_ALFRED_LOCAL_PATH if save_local else None,
@@ -647,8 +651,10 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--stocks-bronze-key", default=DEFAULT_STOCKS_S3_KEY, help="Clave R2 Bronze de stocks.")
     parser.add_argument("--macro-bronze-key", default=DEFAULT_MACRO_S3_KEY, help="Clave R2 Bronze de macro.")
+    parser.add_argument("--alfred-bronze-key", default=DEFAULT_ALFRED_S3_KEY, help="Clave R2 Bronze de ALFRED.")
     parser.add_argument("--stocks-silver-key", default=DEFAULT_SILVER_STOCKS_S3_KEY, help="Clave R2 Silver de stocks.")
     parser.add_argument("--macro-silver-key", default=DEFAULT_SILVER_MACRO_S3_KEY, help="Clave R2 Silver de macro.")
+    parser.add_argument("--alfred-silver-key", default=DEFAULT_SILVER_ALFRED_S3_KEY, help="Clave R2 Silver de ALFRED.")
     parser.add_argument("--dry-run", action="store_true", help="Ejecuta validaciones sin escribir en disco ni R2.")
     parser.add_argument("--no-local-backup", action="store_true", help="No guarda copia local en data/ (útil en Lambda).")
     return parser.parse_args()
@@ -660,8 +666,10 @@ if __name__ == "__main__":
         run_silver_pipeline(
             stocks_bronze_key=args.stocks_bronze_key,
             macro_bronze_key=args.macro_bronze_key,
+            alfred_bronze_key=args.alfred_bronze_key,
             stocks_silver_key=args.stocks_silver_key,
             macro_silver_key=args.macro_silver_key,
+            alfred_silver_key=args.alfred_silver_key,
             dry_run=args.dry_run,
             save_local=not args.no_local_backup,
         )

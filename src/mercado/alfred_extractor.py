@@ -232,6 +232,10 @@ class AlfredBronzeETL:
         series_ids: tuple[str, ...] = ALFRED_SERIES_DEFAULT,
         s3_key: str = DEFAULT_ALFRED_S3_KEY,
         local_path: Path | None = DEFAULT_ALFRED_LOCAL_PATH,
+        observation_start: str = DEFAULT_OBS_START,
+        observation_end: str = DEFAULT_OBS_END,
+        realtime_start: str = DEFAULT_REALTIME_START,
+        realtime_end: str = DEFAULT_REALTIME_END,
         dry_run: bool = False,
         client: httpx.AsyncClient | None = None,
     ) -> dict[str, Any]:
@@ -245,7 +249,15 @@ class AlfredBronzeETL:
             all_rows: list[dict[str, Any]] = []
             counts: dict[str, int] = {}
             for sid in series_ids:
-                rows = await descargar_serie_alfred(client=http_client, series_id=sid, api_key=self._api_key)
+                rows = await descargar_serie_alfred(
+                    client=http_client,
+                    series_id=sid,
+                    api_key=self._api_key,
+                    observation_start=observation_start,
+                    observation_end=observation_end,
+                    realtime_start=realtime_start,
+                    realtime_end=realtime_end,
+                )
                 all_rows.extend(rows)
                 counts[sid] = len(rows)
         finally:
@@ -281,14 +293,31 @@ class AlfredBronzeETL:
 
 
 async def ejecutar_alfred_bronze(
+    start_date: str | None = None,
+    end_date: str | None = None,
+    s3_key: str = DEFAULT_ALFRED_S3_KEY,
     dry_run: bool = False,
     save_local: bool = True,
 ) -> dict[str, Any]:
     """Punto de entrada asíncrono para ejecutar la ingesta Bronze de FRED/ALFRED."""
     etl = AlfredBronzeETL()
+    local_path = (
+        (
+            DEFAULT_ALFRED_LOCAL_PATH
+            if s3_key == DEFAULT_ALFRED_S3_KEY
+            else Path("data") / Path(s3_key).name
+        )
+        if save_local
+        else None
+    )
     try:
         return await etl.ejecutar(
-            local_path=DEFAULT_ALFRED_LOCAL_PATH if save_local else None,
+            s3_key=s3_key,
+            local_path=local_path,
+            observation_start=start_date or DEFAULT_OBS_START,
+            observation_end=end_date or DEFAULT_OBS_END,
+            realtime_start=start_date or DEFAULT_REALTIME_START,
+            realtime_end=end_date or DEFAULT_REALTIME_END,
             dry_run=dry_run,
         )
     finally:
@@ -298,10 +327,21 @@ async def ejecutar_alfred_bronze(
 def main() -> None:
     """CLI para ejecutar la ingesta Bronze de IPC NSA y PIB avance desde FRED/ALFRED."""
     parser = argparse.ArgumentParser(description="ETL Bronze FRED/ALFRED (IPC NSA + PIB Initial Release)")
+    parser.add_argument("--start-date", default=None, help="Fecha inicio YYYY-MM-DD (obs y realtime).")
+    parser.add_argument("--end-date", default=None, help="Fecha fin YYYY-MM-DD (obs y realtime).")
+    parser.add_argument("--s3-key", default=DEFAULT_ALFRED_S3_KEY, help="Clave R2 destino.")
     parser.add_argument("--dry-run", action="store_true", help="Valida y compacta sin escribir en disco ni R2.")
     parser.add_argument("--no-local-backup", action="store_true", help="No guarda copia local en data/.")
     args = parser.parse_args()
-    asyncio.run(ejecutar_alfred_bronze(dry_run=args.dry_run, save_local=not args.no_local_backup))
+    asyncio.run(
+        ejecutar_alfred_bronze(
+            start_date=args.start_date,
+            end_date=args.end_date,
+            s3_key=args.s3_key,
+            dry_run=args.dry_run,
+            save_local=not args.no_local_backup,
+        )
+    )
 
 
 if __name__ == "__main__":
