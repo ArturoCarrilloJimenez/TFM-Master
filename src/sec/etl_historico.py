@@ -1,3 +1,4 @@
+import argparse
 import asyncio
 from typing import Any
 
@@ -101,6 +102,8 @@ class SECHistoricalETL:
         target_s3_key: str = "raw/sec/10k-10q-2010-2023.parquet",
         dispatch_to_scraper: bool = True,
         scraper_batch_size: int = 100,
+        execution_mode: str = "batch",
+        deadline_seconds: int | None = None,
     ) -> dict[str, Any]:
         """Ejecuta la extracción, compacta 10-Q/10-K a Parquet ZSTD y despacha 8-K al cluster de scraping.
 
@@ -173,16 +176,21 @@ class SECHistoricalETL:
             scraper_tasks = [self._build_sec_scraper_task(f) for f in filings_8k]
 
             job_id = f"sec-8k-{start_date}-to-{end_date}"
-            scraper_result = await self.scraper_client.dispatch_tasks(
-                job_id=job_id,
-                tasks=scraper_tasks,
-                batch_size=scraper_batch_size,
-                global_context={
+            dispatch_kwargs: dict[str, Any] = {
+                "job_id": job_id,
+                "tasks": scraper_tasks,
+                "batch_size": scraper_batch_size,
+                "global_context": {
                     "start_date": start_date,
                     "end_date": end_date,
                     "source": "TFM-Master",
                 },
-            )
+            }
+            if execution_mode != "batch":
+                dispatch_kwargs["execution_mode"] = execution_mode
+            if deadline_seconds is not None:
+                dispatch_kwargs["deadline_seconds"] = deadline_seconds
+            scraper_result = await self.scraper_client.dispatch_tasks(**dispatch_kwargs)
 
         logger.info("Pipeline ETL finalizado con éxito.")
 
@@ -204,6 +212,8 @@ def run_sec_historical_etl(
     target_s3_key: str = "raw/sec/10k-10q-2010-2023.parquet",
     dispatch_to_scraper: bool = True,
     scraper_batch_size: int = 100,
+    execution_mode: str = "batch",
+    deadline_seconds: int | None = None,
 ) -> dict[str, Any]:
     """Punto de entrada síncrono para scripts de ejecución directa o tareas cron."""
     etl = SECHistoricalETL()
@@ -214,9 +224,46 @@ def run_sec_historical_etl(
             target_s3_key=target_s3_key,
             dispatch_to_scraper=dispatch_to_scraper,
             scraper_batch_size=scraper_batch_size,
+            execution_mode=execution_mode,
+            deadline_seconds=deadline_seconds,
         )
     )
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ETL SEC EDGAR: 10-K/10-Q a R2 y despacho de 8-K al scraper.")
+    parser.add_argument("--start-date", default="2010-01-01", help="Fecha inicio YYYY-MM-DD.")
+    parser.add_argument("--end-date", default="2023-12-31", help="Fecha fin YYYY-MM-DD.")
+    parser.add_argument(
+        "--target-s3-key",
+        default="raw/sec/10k-10q-2010-2023.parquet",
+        help="Clave S3/R2 destino para el Parquet de 10-K/10-Q.",
+    )
+    parser.add_argument("--no-dispatch", action="store_true", help="No despachar tareas 8-K al scraper.")
+    parser.add_argument("--batch-size", type=int, default=100, help="Tamaño de lote al despachar al scraper.")
+    parser.add_argument(
+        "--execution-mode",
+        choices=["batch", "fast_batch"],
+        default="batch",
+        help="Modo de ejecución en WebScrapingDistributed ('batch' o 'fast_batch').",
+    )
+    parser.add_argument(
+        "--deadline-seconds",
+        type=int,
+        default=None,
+        help="Límite SLA en segundos para fast_batch (ej. 180).",
+    )
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    run_sec_historical_etl()
+    args = _parse_args()
+    run_sec_historical_etl(
+        start_date=args.start_date,
+        end_date=args.end_date,
+        target_s3_key=args.target_s3_key,
+        dispatch_to_scraper=not args.no_dispatch,
+        scraper_batch_size=args.batch_size,
+        execution_mode=args.execution_mode,
+        deadline_seconds=args.deadline_seconds,
+    )

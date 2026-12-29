@@ -37,6 +37,9 @@ class Settings(BaseSettings):
     gemini_model: str = "gemini-3.1-flash-lite"
     xai_api_key: str = ""
 
+    # Finnhub (opcional para descubrimiento diario de noticias financieras)
+    finnhub_api_key: str = ""
+
     # FRED / ALFRED (Federal Reserve Bank of St. Louis)
     fred_api_key: str = ""
 

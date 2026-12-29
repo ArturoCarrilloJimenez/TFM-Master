@@ -205,6 +205,8 @@ async def run_bronze_pipeline(
     dataset: str = "all",
     start_date: str = DEFAULT_START_DATE,
     end_date: str = DEFAULT_END_DATE,
+    stocks_s3_key: str = DEFAULT_STOCKS_S3_KEY,
+    macro_s3_key: str = DEFAULT_MACRO_S3_KEY,
     dry_run: bool = False,
     save_local: bool = True,
 ) -> dict[str, dict[str, Any]]:
@@ -216,6 +218,7 @@ async def run_bronze_pipeline(
             resultados["stocks"] = await etl.ejecutar_bancos(
                 start_date=start_date,
                 end_date=end_date,
+                s3_key=stocks_s3_key,
                 local_path=DEFAULT_STOCKS_LOCAL_PATH if save_local else None,
                 dry_run=dry_run,
             )
@@ -223,6 +226,7 @@ async def run_bronze_pipeline(
             resultados["macro"] = await etl.ejecutar_macro(
                 start_date=start_date,
                 end_date=end_date,
+                s3_key=macro_s3_key,
                 local_path=DEFAULT_MACRO_LOCAL_PATH if save_local else None,
                 dry_run=dry_run,
             )
@@ -240,6 +244,8 @@ def _parse_args() -> argparse.Namespace:
     parser.add_argument("--dataset", choices=["stocks", "macro", "calendar", "all"], default="all")
     parser.add_argument("--start-date", default=DEFAULT_START_DATE, help="Fecha inicio YYYY-MM-DD (inclusive).")
     parser.add_argument("--end-date", default=DEFAULT_END_DATE, help="Fecha fin YYYY-MM-DD (exclusiva).")
+    parser.add_argument("--stocks-s3-key", default=DEFAULT_STOCKS_S3_KEY, help="Clave S3/R2 destino para stocks.")
+    parser.add_argument("--macro-s3-key", default=DEFAULT_MACRO_S3_KEY, help="Clave S3/R2 destino para macro.")
     parser.add_argument("--dry-run", action="store_true", help="Valida descarga sin persistir en disco ni R2.")
     parser.add_argument("--no-local-backup", action="store_true", help="No guarda copia local en data/ (útil en Lambda).")
     return parser.parse_args()
@@ -252,6 +258,8 @@ if __name__ == "__main__":
             dataset=args.dataset,
             start_date=args.start_date,
             end_date=args.end_date,
+            stocks_s3_key=args.stocks_s3_key,
+            macro_s3_key=args.macro_s3_key,
             dry_run=args.dry_run,
             save_local=not args.no_local_backup,
         )
