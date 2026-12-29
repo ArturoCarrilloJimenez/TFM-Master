@@ -1,6 +1,6 @@
 # 02 — CatBoost Quantile Regression (`CB00–CB03`)
 
-Este documento recoge la auditoría previa, el diseño experimental inicial, los resultados verificados y el análisis de complementariedad de **CatBoost Quantile y MultiQuantile Regression** frente a LightGBM (`01_LightGBM.md`) y al baseline empírico (`00_Baselines.md`).
+> **Cómo leer este documento:** Aquí explicamos desde cero qué diferencia a **CatBoost** de LightGBM (sus **árboles simétricos** y su modo conjunto **MultiQuantile**), justificamos sus hiperparámetros conservadores iniciales, presentamos los resultados reales de `CB00–CB03` y analizamos cómo se complementa con LightGBM de cara a un futuro *ensemble*.
 
 Los protocolos comunes se encuentran en [`docs/metodologia/`](../metodologia/Validacion_Temporal.md).
 
@@ -14,60 +14,73 @@ Los protocolos comunes se encuentran en [`docs/metodologia/`](../metodologia/Val
 | **Notebook principal** | [`src/notebooks/modelos/02_exp_catboost.ipynb`](../../src/notebooks/modelos/02_exp_catboost.ipynb) |
 | **Módulos reutilizados** | [`src/shared/quantile_eval.py`](../../src/shared/quantile_eval.py), [`src/shared/quantile_pipeline.py`](../../src/shared/quantile_pipeline.py) |
 | **Dataset y hash SHA-256** | `Gold52` (`4bbdd7f8c53a3f258c25226d3314c5c27e88d646f3fbd7dfb09445878e2fb3ba`) |
-| **Variables predictoras** | **51** (`FEATURES_HIBRIDO_PROD`; idénticas a LightGBM; `ticker` excluido) |
+| **Variables predictoras** | **51** (`FEATURES_HIBRIDO_PROD`; idénticas a LightGBM; sin `ticker`) |
 | **Protocolo temporal** | Walk-Forward expansivo 2019–2023 (N = 7.548; 1.258 sesiones × 6 bancos), semilla `42` |
 | **Artefactos OOF / Métricas** | `data/experiments/oof_catboost_*_gold52.parquet`, `data/experiments/metrics_catboost_*_gold52.json`, `data/experiments/bootstrap_catboost_cb00_cb03_gold52.json` |
 | **Artefactos Ensemble** | `data/experiments/ensemble/ensemble_oof_catboost_*_gold52.parquet` (y `ensemble_meta_*.json`) |
-| **Estado** | **Fase inicial completada (sin Optuna ni calibración) — Candidato `CB01` seleccionado para optimización** |
+| **Estado** | **Fase inicial completada (sin Optuna ni calibración) — `CB01` seleccionado para optimización** |
 
 > **Nota metodológica obligatoria:** Los resultados OOF 2019–2023 constituyen **evidencia experimental de desarrollo** y no un test final independiente.
 
 ---
 
-## 2. Fundamento Teórico de CatBoost en Regresión Cuantílica
+## 2. Cómo funciona CatBoost desde cero (y en qué se diferencia de LightGBM)
 
-CatBoost (Prokhorenkova et al., 2018) se diferencia de LightGBM en tres aspectos estructurales clave:
+CatBoost (Prokhorenkova et al., 2018) también es un algoritmo de ***Gradient Boosting* con árboles de decisión** (entrena árboles en cadena corrigiendo los errores previos), pero construye los árboles con una filosofía distinta a LightGBM:
 
-1. **Árboles simétricos (*oblivious trees*):** Todos los nodos de un mismo nivel del árbol utilizan exactamente la misma variable y el mismo umbral de división. Un árbol de profundidad `depth = 4` produce $2^4 = 16$ hojas balanceadas. Esta estructura actúa como un **regularizador estructural intrínseco**, reduciendo la varianza frente al crecimiento *leaf-wise* de LightGBM y haciendo la inferencia extremadamente rápida.
-2. **Dos modos nativos de regresión cuantílica:**
-   - **`Quantile:alpha=tau` (independiente):** Entrena un modelo separado para `q10` y otro para `q90`, permitiendo que cada cola seleccione las particiones simétricas más informativas para su propia asimetría (p. ej., riesgo de caída frente a rebotes).
-   - **`MultiQuantile:alpha=0.1,0.9` (conjunto):** Entrena un único conjunto de árboles con vectores de salida bidimensionales `[q10, q90]`, compartiendo las particiones entre ambas colas y reduciendo el tiempo de entrenamiento.
-3. **Muestreo y regularización:** Con pérdida `Quantile` / `MultiQuantile`, CatBoost soporta muestreo estocástico tipo `Bernoulli` (`subsample`), muestreo de columnas por nivel (`rsm`), regularización $L_2$ en hojas (`l2_leaf_reg`) y perturbación aleatoria de puntuaciones de división (`random_strength`).
+### 2.1. Árboles simétricos (*oblivious trees*) frente a árboles *leaf-wise*
+
+- En **LightGBM (*leaf-wise*)**, cada rama puede hacer preguntas diferentes y crecer más por un lado que por otro (árbol asimétrico).
+- En **CatBoost (árboles simétricos)**, **todos los nodos del mismo nivel hacen exactamente la misma pregunta y con el mismo umbral**.
+
+```mermaid
+flowchart TD
+    R["Nivel 0: ¿VIX ayer > 25?"]
+    R -- "No" --> N1["Nivel 1: ¿rv_5d > 0.02?"]
+    R -- "Sí" --> N2["Nivel 1: ¿rv_5d > 0.02? (MISMA pregunta)"]
+    N1 -- "No" --> H1["Hoja 1"]
+    N1 -- "Sí" --> H2["Hoja 2"]
+    N2 -- "No" --> H3["Hoja 3"]
+    N2 -- "Sí" --> H4["Hoja 4"]
+```
+
+**¿Por qué es interesante para finanzas?**
+1. **Regularización estructural natural:** al obligar a todo el nivel a compartir regla, el árbol no puede crear una rama hiper-especializada para memorizar un solo día anómalo. Reduce el sobreajuste de forma nativa.
+2. **Estructura diferente = diversidad para *ensembles*:** como CatBoost y LightGBM particionan el espacio de forma distinta, sus errores no son idénticos.
+
+### 2.2. Dos modos de predecir cuantiles: `Quantile` vs. `MultiQuantile`
+
+- **`Quantile:alpha=tau` (2 modelos independientes):** entrena un CatBoost para `q10` y otro para `q90`. Cada cola tiene libertad total para elegir las variables que mejor explican sus riesgos (por ejemplo, caídas bruscas vs. rebotes).
+- **`MultiQuantile:alpha=0.1,0.9` (1 modelo conjunto):** entrena un único modelo que devuelve `[q10, q90]` a la vez en cada hoja. Es más rápido (~30 % menos tiempo) y comparte estructura entre ambas colas, pero sacrifica algo de especialización por cola.
+
+### 2.3. Guía individual de los hiperparámetros iniciales de CatBoost
+
+No copiamos los parámetros de LightGBM (`max_depth=2, num_leaves=3`) porque un árbol simétrico tiene otra dinámica. Elegimos una configuración inicial **conservadora y regularizada** común a `CB00–CB03`:
+
+| Hiperparámetro | Valor inicial | Qué controla | Efecto esperado y por qué se eligió así |
+|---|---:|---|---|
+| **`depth`** | `4` | Niveles del árbol simétrico ($2^4 = 16$ hojas balanceadas). | Suficiente capacidad sin crear hojas diminutas; buen punto de partida antes de Optuna. |
+| **`iterations`** | `400` | Número total de árboles en la cadena. | Combinado con `lr=0.03`, permite convergencia suave sin usar *early stopping* sobre test. |
+| **`learning_rate`** | `0.03` | Paso de aprendizaje de cada árbol. | Ritmo conservador para evitar sobreajuste rápido. |
+| **`l2_leaf_reg`** | `10.0` | Penalización $L_2$ sobre los valores de las hojas. | Freno fuerte (el valor por defecto es `3.0`) para evitar predicciones extremas por ruido. |
+| **`random_strength`** | `1.0` | Ruido aleatorio añadido al evaluar divisiones candidatas. | Ayuda a no fijarse siempre en la misma variable y reduce sobreajuste. |
+| **`bootstrap_type` + `subsample`** | `Bernoulli`, `0.8` | Cada árbol usa un 80 % aleatorio de las filas. | Estabiliza el entrenamiento (compatible con pérdida `Quantile`/`MultiQuantile`). |
+| **`rsm`** (*Random Subspace Method*) | `0.8` | Cada nivel considera un 80 % aleatorio de las 51 features. | Equivalente a `colsample_bytree`; diversifica las variables usadas. |
 
 ---
 
-## 3. Auditoría Previa (PIT, Dependencias y Configuración Conservadora)
+## 3. Auditoría Previa (PIT y Cero Fuga)
 
-- **Disponibilidad:** `catboost` ya estaba disponible en el entorno gestionado por `uv`, sin necesidad de modificar `pyproject.toml` ni `uv.lock`.
-- **Variables categóricas y Zero Leakage:** Se verificó que `FEATURES_HIBRIDO_PROD` contiene exactamente 51 variables numéricas y **no incluye `ticker`**. Por tanto, no se activa *target statistics / ordered encoding* categórico y no existe riesgo de fuga por encoding en el mismo día o futuro.
-- **Configuración inicial conservadora justificada:** No se trasladaron mecánicamente los parámetros de LightGBM (`max_depth=2, num_leaves=3`), dado que los árboles simétricos tienen dinámica de capacidad distinta. Se fijó una configuración regularizada común a `CB00–CB03`:
-  - `depth = 4` (16 hojas simétricas; equilibrio entre expresividad y regularización).
-  - `iterations = 400`, `learning_rate = 0.03` (convergencia suave sin *early stopping* sobre test).
-  - `l2_leaf_reg = 10.0` (penalización $L_2$ fuerte en hojas).
-  - `random_strength = 1.0` (exploración moderada en divisiones).
-  - `bootstrap_type = "Bernoulli"`, `subsample = 0.8`, `rsm = 0.8` (submuestreo de filas y columnas por nivel).
-  - `random_seed = 42`, sin calibración ni ponderación de observaciones.
+- **Dependencias:** `catboost` ya estaba instalado en el entorno `uv` (sin cambios en `pyproject.toml` ni `uv.lock`).
+- **Variables categóricas y PIT:** CatBoost es famoso por su *ordered target encoding* para columnas categóricas, pero nuestras 51 predictoras (`FEATURES_HIBRIDO_PROD`) son **100 % numéricas** y **no incluyen `ticker`**. Por tanto, no existe ningún riesgo de fuga por encoding categórico del mismo día o futuro.
 
 ---
 
-## 4. Diseño Experimental Inicial (`CB00–CB03`)
+## 4. Diseño Experimental (`CB00–CB03`) y Resultados Reales
 
-El objetivo de esta primera fase fue **aislar dos efectos de forma limpia**: (1) el cambio de familia algorítmica (LightGBM → CatBoost) y (2) la interacción entre entrenamiento separado vs. conjunto (`Quantile` vs. `MultiQuantile`) y escalado adaptativo (`S10` vs. target original).
+Aislamos dos efectos de forma limpia: **escalar con `S10` vs. no escalar**, y **`Quantile` separado vs. `MultiQuantile` conjunto**, todo ello **sin Optuna ni calibración**. Todos los experimentos presentan **0 cruces de cuantiles** sobre las 7.548 observaciones OOF (2019–2023).
 
-| ID | Arquitectura | Escalador | Descripción |
-|---|---|---|---|
-| `CB00` | `Quantile` (2 modelos) | Ninguno ($s=1$) | CatBoost Quantile sobre target original |
-| **`CB01`** | **`Quantile` (2 modelos)** | **`S10`** | **CatBoost Quantile sobre target normalizado `S10`** |
-| `CB02` | `MultiQuantile` (1 modelo) | `S10` | CatBoost MultiQuantile conjunto sobre `S10` |
-| `CB03` | `MultiQuantile` (1 modelo) | Ninguno ($s=1$) | CatBoost MultiQuantile sobre target original |
-
----
-
-## 5. Resultados Cuantitativos Verificados (OOF 2019–2023, N = 7.548)
-
-### 5.1. Comparativa global (distinguiendo modelos sin calibrar y calibrados)
-
-Todos los experimentos presentan **0 cruces de cuantiles**.
+### 4.1. Comparativa global (separando modelos sin calibrar y calibrados)
 
 | Modelo | Familia / Calibración | Winkler (bps) | Pinball q10 / q90 (bps) | Skill vs `E00` | Cobertura (%) | Colas L / H (%) | Anchura Med / P90 (%) | Exc. L / H (bps) | Train / Infer (s) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -81,39 +94,31 @@ Todos los experimentos presentan **0 cruces de cuantiles**.
 | **`CB01`** | **CatBoost Q + `S10` (sin cal.)** | **435,30** | **22,43 / 21,10** | **+14,35 %** | **75,62 %** | **12,59 / 11,79** | **2,11 / 3,88** | **80,79 / 70,74** | **16,01 / 0,03** |
 | *Ref. cal.* `C01_120` | *LGBM H01 + Calib. W=120* | *429,32* | — | *+15,53 %* | *80,06 %* | *10,16 / 9,78* | *2,28 / 4,51* | *78,64 / 63,17* | *+0,49 s* |
 
-> **Comparación justa:** `CB01` (435,30 bps) **no ha pasado todavía por Optuna ni por calibración causal**, por lo que debe compararse directamente con los modelos sin calibrar (`E03`, `P00`, `H01`), y no en igualdad de condiciones con `C01_120`.
+### 4.2. Qué nos dice el bootstrap pareado ($L = 10$, `bootstrap_catboost_cb00_cb03_gold52.json`)
 
-### 5.2. Significancia estadística (Bootstrap pareado por bloques, $L=10$)
-
-Artefacto: `data/experiments/bootstrap_catboost_cb00_cb03_gold52.json` (con sensibilidad verificada en $L=5$ y $L=20$).
-
-- **`CB01` vs `E03` (LGBM base):** $\Delta = -22,73$ bps (IC95 $L=10$: $[-46,4, -7,0]$) → **Mejora estadísticamente significativa**.
-- **`CB01` vs `P00` (LGBM + `S10` sin Optuna):** $\Delta = -3,60$ bps (IC95 $L=10$: $[-9,4, +1,1]$) → Mejora descriptiva (no significativa al 95 %), además de aportar +2,45 pp de cobertura (75,62 % frente a 73,17 %).
-- **`CB01` vs `H01` (LGBM + `S10` optimizado con Optuna):** $\Delta = +3,71$ bps (IC95 $L=10$: $[-1,6, +9,4]$) → **Diferencia estadísticamente no significativa**, a pesar de que `CB01` usa hiperparámetros conservadores sin optimizar.
-- **Efecto del escalado `S10` en CatBoost:** `CB01` mejora en **−14,39 bps** a `CB00` (y `CB02` mejora en **−14,65 bps** a `CB03`), confirmando que **`S10` es altamente transferible fuera de LightGBM**.
-- **Efecto `Quantile` vs `MultiQuantile`:** Entrenar colas independientes (`CB01`: 435,30 bps) supera en **−4,89 bps** al entrenamiento conjunto (`CB02`: 440,19 bps), aunque `CB02` reduce el tiempo de entrenamiento en un 30 % (`11,20 s` vs `16,01 s`) y obtiene el mejor resultado en *earnings* (**1.020,37 bps**, Cov **62,60 %**).
+1. **El escalador `S10` también funciona de maravilla en CatBoost:** reduce el Winkler en **−14,39 bps** en modo `Quantile` (`CB00 → CB01`) y en **−14,65 bps** en `MultiQuantile` (`CB03 → CB02`). Esto demuestra que `S10` no era un truco exclusivo de LightGBM.
+2. **`CB01` supera significativamente a `E03`:** $\Delta = -22{,}73$ bps (IC95 $[-46{,}4, -7{,}0]$).
+3. **`CB01` frente a `P00` (comparación más justa entre modelos sin Optuna):** $\Delta = -3{,}60$ bps (IC95 $[-9{,}4, +1{,}1]$, mejora descriptiva no significativa al 95 %, con +2,45 pp de cobertura).
+4. **`CB01` sin optimizar frente a `H01` optimizado con Optuna:** $\Delta = +3{,}71$ bps (IC95 $[-1{,}6, +9{,}4]$, **diferencia no significativa**). Es un resultado muy prometedor: sin haber ajustado hiperparámetros todavía, `CB01` ya está estadísticamente empatado con nuestro mejor LightGBM sin calibrar.
+5. **`Quantile` vs. `MultiQuantile`:** entrenar colas separadas (`CB01`: 435,30 bps) gana en **−4,89 bps** al modelo conjunto (`CB02`: 440,19 bps), aunque `CB02` es más rápido (`11,20 s` vs `16,01 s`) y logra el mejor desempeño en *earnings* (**1.020,37 bps**, Cov **62,60 %**).
 
 ---
 
-## 6. Diagnóstico de Complementariedad (`CB01` vs `H01`)
+## 5. Diagnóstico de Complementariedad (`CB01` vs `H01`)
 
-El análisis pareado entre las predicciones OOF sin calibrar de `CB01` y `H01` demuestra que CatBoost aporta diversidad útil para un futuro *ensemble*:
+¿Para qué sirve combinar dos modelos en un *ensemble*? Solo aporta valor si **no se equivocan exactamente en los mismos días**. Medimos esto con tres herramientas sencillas:
 
-- **Correlación de pérdidas Winkler:** $r = 0,982$ por observación y $r = 0,985$ por fecha (alta coherencia en la estructura de riesgo, pero no idéntica).
-- **Incumplimientos de cobertura:** Índice de Jaccard de **0,832**, con **52 incumplimientos exclusivos de `H01`** (donde `CB01` acierta) y **266 incumplimientos exclusivos de `CB01`** (donde `H01` acierta, reflejando su menor cobertura previa a Optuna/calibración).
-- **Tasa de victoria local:** `CB01` obtiene menor pérdida Winkler que `H01` en el **68,0 % de las observaciones** y en el **66,1 % de las fechas** (debido a intervalos ligeramente más ajustados en días normales, mientras `H01` protege mejor en extremos).
-- **Ventajas por régimen, año y banco:** `CB01` supera a `H01` en **Días normales** (`310,97` vs `311,25` bps), **Earnings** (`1.033,74` vs `1.045,72` bps), años **2021** y **2023**, y en los bancos **`GS`** y **`MS`**.
+- **Correlación de pérdidas Winkler:** $r = 0{,}982$ por observación y $r = 0{,}985$ por fecha. Ambos capturan la misma estructura general de riesgo, pero mantienen diferencias locales.
+- **Índice de Jaccard de incumplimientos (`0,832`):** mide qué proporción de los fallos totales coinciden en ambos modelos (`1,0` = fallan exactamente en los mismos días). Un `0,832` revela discrepancias reales: hay **52 días en los que `H01` falla pero `CB01` acierta**, y **266 días en los que `CB01` falla pero `H01` acierta** (en parte porque `CB01` aún tiene menor cobertura previa a Optuna/calibración).
+- **Dónde gana cada uno:** `CB01` logra un Winkler más bajo que `H01` en el **68,0 % de las observaciones** y en el **66,1 % de las fechas**, superando a `H01` en **Días normales** (`310,97` vs `311,25` bps), **Earnings** (`1.033,74` vs `1.045,72` bps), años **2021** y **2023**, y bancos **`GS`** y **`MS`**. En cambio, `H01` protege mejor los días de estrés extremo.
 
 ---
 
-## 7. Decisiones, Limitaciones y Próximos Pasos
+## 6. Decisiones, Limitaciones y Próximos Pasos
 
-1. **Arquitectura seleccionada para la siguiente fase:** **`CB01` (`Quantile` independiente + `S10`)**. Logra el mejor Winkler de las cuatro variantes, supera descriptivamente a `P00` sin optimización alguna, iguala estadísticamente a `H01` optimizado y muestra fuerte complementariedad en días normales, *earnings*, `GS` y `MS`.
-2. **Alternativas descartadas para optimización prioritaria:** `CB00` y `CB03` (sin escalar, claramente inferiores) y `CB02` (`MultiQuantile`, ~5 bps peor en Winkler global, aunque se conservan sus OOF por su buen rendimiento en *earnings*).
-3. **Limitaciones actuales:**
-   - Cobertura global de `CB01` en 75,62 % (−4,38 pp respecto al 80 %), esperada al no haberse optimizado aún la regularización ni aplicado calibración causal.
-   - Subcobertura persistente en *earnings* (común con LightGBM).
-4. **Próximos pasos recomendados (pendientes de autorización):**
-   - Optimización de hiperparámetros de `CB01` mediante Optuna con validación temporal anidada (mismo protocolo que `H01`, ver [`Optimizacion_Hiperparametros.md`](../metodologia/Optimizacion_Hiperparametros.md)).
-   - Aplicación de calibración causal `C01_120` sobre el CatBoost optimizado para comparación justa frente a `C01_120` de LightGBM.
-   - Evaluación posterior de un *ensemble* `LightGBM + CatBoost` (y modelos adicionales pendientes) aprovechando los artefactos ya exportados en `data/experiments/ensemble/`.
+1. **Candidato seleccionado:** **`CB01` (`Quantile` independiente + `S10`)** pasa a la siguiente fase de optimización. Se descartan `CB00`/`CB03` (sin escalar) y se mantiene `CB02` como referencia secundaria por su buen comportamiento en *earnings*.
+2. **Limitaciones actuales:** cobertura global todavía en 75,62 % (−4,38 pp respecto al 80 %) al no haberse ejecutado Optuna ni calibración causal, y subcobertura persistente en *earnings*.
+3. **Próximos pasos (pendientes de autorización):**
+   - Optimizar `CB01` con Optuna TPE y validación temporal anidada (mismo protocolo que `H01`).
+   - Aplicar calibración causal `C01_120` para compararlo en igualdad de condiciones con LightGBM `C01_120`.
+   - Explorar posteriormente un *ensemble* `LightGBM + CatBoost` aprovechando los OOF ya exportados en `data/experiments/ensemble/`.
