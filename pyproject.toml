@@ -17,6 +17,10 @@ dependencies = [
     "sentence-transformers>=6.2.0",
     "transformers>=5.22.1",
     "torch>=2.15.0",
+    "lightgbm>=4.7.0",
+    "xgboost>=3.5.0",
+    "catboost>=1.2.10",
+    "arch>=9.0.0",
 ]
 
 

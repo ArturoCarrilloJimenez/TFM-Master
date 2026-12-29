@@ -14,7 +14,7 @@ flowchart TD
     CAT["etl_categorizador.py — Gatekeeper v2 (all-MiniLM-L6-v2)<br/>Caché inmutable cat_hash | Poda 69,56% ruido"]
     RUIDO["Descartadas: 62.496 artículos (is_ruido=True)"]
     SENT["etl_sentimientos.py — Claude Haiku 5.5 (Batch/Realtime)<br/>Caché inmutable input_hash (24.900 únicos, 1,29 USD)"]
-    SLV_ETL["etl_silver.py — Orquestador Silver (poda texto crudo)"]
+    SLV_ETL["etl_silver.py — Orquestador Silver (poda texto crudo + corrección PIT 00:00:xx/00:01 ET en sesiones NYSE)"]
     SLV["SILVER processed/huggingface/<br/>multisource_bancos_2010_2023.parquet (27.350 x 24, 0 nulos)"]
     GLD["GOLD gold/ (Fase 3)<br/>merge_asof Point-in-Time (regla t+1 date_only) + Sentiment Decay T(1/2)"]
 
@@ -58,10 +58,10 @@ $env:PYTHONPATH="src"; uv run python -m articulos.etl_silver --mode realtime
 
 | Columna | Tipo | Origen | Fórmula / Regla | Qué significa | Impacto: Corto (1–5d) / Medio (1–3m) / Largo (>6m) |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| `date` | `string` | Bronze (`normalizar_fechas_ny`) | `YYYY-MM-DD HH:MM:SS` en hora NY. | Representación textual de `datetime` para inspección rápida. | Redundante con `datetime` (solo inspección). |
-| `datetime` | `timestamp[us, America/New_York]` | Bronze (`normalizar_fechas_ny`) | Conversión UTC → `America/New_York` (sin desplazar fechas `00:00:00`). | Marca horaria exacta en horario oficial NYSE. | **Crítico en corto plazo (`t+1`):** gobierna el corte `08:30–09:30 AM ET` en `merge_asof`. |
-| `has_exact_time` | `bool` | Bronze (`normalizar_fechas_ny`) | `True` si el origen tenía reloj real (`11.450` filas); `False` si era `00:00:00` (`15.900`). | Indica si se conoce la hora exacta de publicación. | **Crítico en corto plazo:** obliga a desplazar a `t+1` los registros `False` para garantizar *Zero Data Leakage*. |
-| `market_session` | `string` | Bronze (`normalizar_fechas_ny`) | `premarket` (`<09:30`), `intraday` (`09:30–16:00`), `afterhours` (`≥16:00`), `date_only`. | Franja operativa NYSE en la que salió la noticia. | **Corto:** **muy alto** (`premarket` entra el día `t`; `intraday`/`afterhours`/`date_only` pasan a `t+1`). **Medio/Largo:** bajo. |
+| `date` | `string` | Bronze (`normalizar_fechas_ny`) / Silver (`normalizar_timestamps_silver_noticias`) | `YYYY-MM-DD HH:MM:SS` en hora NY (`00:00:00` en las noticias reclasificadas). | Representación textual de `datetime` para inspección rápida. | Redundante con `datetime` (solo inspección). |
+| `datetime` | `timestamp[us, America/New_York]` | Bronze (`normalizar_fechas_ny`) / Silver (`normalizar_timestamps_silver_noticias`) | Conversión UTC → `America/New_York` (sin desplazar fechas `00:00:00`); en Silver, `00:00:xx`/`00:01:00 ET` en sesión NYSE se normaliza a `00:00:00 ET`. | Marca horaria exacta en horario oficial NYSE. | **Crítico en corto plazo (`t+1`):** gobierna el corte `08:30–09:30 AM ET` en `merge_asof`. |
+| `has_exact_time` | `bool` | Bronze (`normalizar_fechas_ny`) + corrección Silver `ADR-NEWS-06` | `False` si el origen era `00:00:00` (`15.900`) **o** si la marca era `00:00:xx`/`00:01:00 ET` en una fecha con sesión NYSE (`207` reclasificadas): **`True = 11.243`, `False = 16.107`** (Bronze original: `11.450 / 15.900`). Las `54` marcas equivalentes en fines de semana/festivos se conservan como `True`. | Indica si se conoce la hora exacta de publicación. | **Crítico en corto plazo:** obliga a desplazar a `t+1` los registros `False` para garantizar *Zero Data Leakage*. |
+| `market_session` | `string` | Bronze (`normalizar_fechas_ny`) + corrección Silver `ADR-NEWS-06` | `premarket` (`<09:30`; `3.202`), `intraday` (`09:30–16:00`; `5.930`), `afterhours` (`≥16:00`; `2.111`), `date_only` (`16.107`; incluye las `207` reclasificadas desde `premarket`). | Franja operativa NYSE en la que salió la noticia. | **Corto:** **muy alto** (`premarket` entra el día `t`; `intraday`/`afterhours`/`date_only` pasan a `t+1`). **Medio/Largo:** bajo. |
 
 ### C. Contexto textual mínimo y cobertura multi-banco (4 columnas)
 
@@ -91,6 +91,15 @@ $env:PYTHONPATH="src"; uv run python -m articulos.etl_silver --mode realtime
 | `sentiment_motivo` | `string` | Silver (`claude-haiku-5-5`) | Explicación breve en 1 frase emitida por el LLM. | Justificación auditable del signo asignado (ej. *"Beat EPS expectations"*). | **Explicabilidad directa** en el dashboard Streamlit (no entra a ML). |
 | `sentiment_model` | `string` | Silver (`etl_sentimientos`) | `claude-haiku-5-5` | Linaje exacto del modelo que generó el score. | Gobernanza y auditoría MLOps. |
 | `sentiment_prompt_ver` | `string` | Silver (`etl_sentimientos`) | `v1_en` | Versión del *System Prompt* institucional usado. | Reproducibilidad y versionado de caché. |
+
+---
+
+### F. Trazabilidad Silver y corrección temporal `ADR-NEWS-06` (`2026-12-26`)
+
+* **Regla (en `etl_silver.py`, no en Bronze):** `normalizar_timestamps_silver_noticias()` convierte a hora `America/New_York` y reclasifica a `date_only` toda noticia con `has_exact_time=True` y hora `00:00:xx` o `00:01:00 ET` **cuya fecha ET es una sesión NYSE** (calendario canónico: `session_date` de `processed/yfinance/stocks_2009_2023.parquet`, cargado por `cargar_sesiones_nyse()` sin rutas locales implícitas ni *fallbacks* silenciosos). Fines de semana y festivos bursátiles conservan su marca (p. ej. `12:01 AM ET` de sábado en MarketWatch/Barron's).
+* **Motivo:** esas marcas son sellos editoriales de edición, no horas de publicación; en días hábiles (`207` filas) precedían hasta `>7 h` al `8-K Item 2.02` correspondiente y filtraban información post-resultados al canal `overnight` de `t`.
+* **Invariantes:** `record_id` (basado en la fecha UTC original), textos, `input_hash` y `sentiment_*` permanecen idénticos; no se recalcula sentimiento.
+* **Reproducibilidad Silver → Gold:** `SHA-256` Silver vigente `015dcb6688a3e64663983c90924e115050c25cd3603427a3a97ebfadadfc4067` (anterior: `5b6ece5bd8b504b3299da57b646a31e70645225409f8a70015f43eb542930cfe`). Las 7 features de noticias de Gold se reproducen con `max_abs_diff = 0.0` desde este Silver mediante `gold.etl_gold.construir_features_articulos`.
 
 ---
 
