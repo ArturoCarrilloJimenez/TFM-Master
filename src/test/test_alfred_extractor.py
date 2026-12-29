@@ -148,8 +148,22 @@ async def test_ejecutar_alfred_bronze(monkeypatch: pytest.MonkeyPatch):
     called: dict[str, Any] = {}
 
     class _FakeETL:
-        async def ejecutar(self, local_path=None, dry_run: bool = False):
+        async def ejecutar(
+            self,
+            s3_key: str = DEFAULT_ALFRED_S3_KEY,
+            local_path: Path | None = None,
+            observation_start: str | None = None,
+            observation_end: str | None = None,
+            realtime_start: str | None = None,
+            realtime_end: str | None = None,
+            dry_run: bool = False,
+        ) -> dict[str, Any]:
+            called["s3_key"] = s3_key
             called["local_path"] = local_path
+            called["observation_start"] = observation_start
+            called["observation_end"] = observation_end
+            called["realtime_start"] = realtime_start
+            called["realtime_end"] = realtime_end
             called["dry_run"] = dry_run
             return {"rows": 1, "dry_run": dry_run}
 
@@ -159,6 +173,7 @@ async def test_ejecutar_alfred_bronze(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr("mercado.alfred_extractor.AlfredBronzeETL", _FakeETL)
     res = await ejecutar_alfred_bronze(dry_run=True, save_local=False)
     assert res["dry_run"] is True
+    assert called["s3_key"] == DEFAULT_ALFRED_S3_KEY
     assert called["local_path"] is None
     assert called["closed"] is True
 
@@ -168,8 +183,22 @@ def test_main_cli(monkeypatch: pytest.MonkeyPatch):
     called: dict[str, Any] = {}
 
     class _FakeETL:
-        async def ejecutar(self, local_path=None, dry_run: bool = False):
+        async def ejecutar(
+            self,
+            s3_key: str = DEFAULT_ALFRED_S3_KEY,
+            local_path: Path | None = None,
+            observation_start: str | None = None,
+            observation_end: str | None = None,
+            realtime_start: str | None = None,
+            realtime_end: str | None = None,
+            dry_run: bool = False,
+        ) -> dict[str, Any]:
+            called["s3_key"] = s3_key
             called["local_path"] = local_path
+            called["observation_start"] = observation_start
+            called["observation_end"] = observation_end
+            called["realtime_start"] = realtime_start
+            called["realtime_end"] = realtime_end
             called["dry_run"] = dry_run
             return {"rows": 1, "dry_run": dry_run}
 
@@ -177,10 +206,28 @@ def test_main_cli(monkeypatch: pytest.MonkeyPatch):
             called["closed"] = True
 
     monkeypatch.setattr("mercado.alfred_extractor.AlfredBronzeETL", _FakeETL)
-    monkeypatch.setattr("sys.argv", ["alfred_extractor", "--dry-run", "--no-local-backup"])
+    monkeypatch.setattr(
+        "sys.argv",
+        [
+            "alfred_extractor",
+            "--start-date",
+            "2026-01-01",
+            "--end-date",
+            "2026-03-31",
+            "--s3-key",
+            "bronze/mercado/alfred_2026.parquet",
+            "--dry-run",
+            "--no-local-backup",
+        ],
+    )
     main()
     assert called["dry_run"] is True
     assert called["local_path"] is None
+    assert called["s3_key"] == "bronze/mercado/alfred_2026.parquet"
+    assert called["observation_start"] == "2026-01-01"
+    assert called["observation_end"] == "2026-03-31"
+    assert called["realtime_start"] == "2026-01-01"
+    assert called["realtime_end"] == "2026-03-31"
     assert called["closed"] is True
 
 
