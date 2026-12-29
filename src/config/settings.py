@@ -40,6 +40,9 @@ class Settings(BaseSettings):
     # Finnhub (opcional para descubrimiento diario de noticias financieras)
     finnhub_api_key: str = ""
 
+    # FRED / ALFRED (Federal Reserve Bank of St. Louis)
+    fred_api_key: str = ""
+
     # Se usa model_config con SettingsConfigDict
     model_config = SettingsConfigDict(
         env_file=(_ROOT_DIR / ".env", ".env"),

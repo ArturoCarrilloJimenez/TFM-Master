@@ -24,7 +24,9 @@ class S3StorageRepository(BaseStorageRepository):
         
         config = Config(
             max_pool_connections=250,
-            retries={'max_attempts': 5, 'mode': 'standard'}
+            retries={'max_attempts': 5, 'mode': 'standard'},
+            request_checksum_calculation="when_required",
+            response_checksum_validation="when_required",
         )
 
         log.info("Abriendo canal persistente con el almacenamiento de objetos S3 (Bootstrap Phase)...")
@@ -38,6 +40,10 @@ class S3StorageRepository(BaseStorageRepository):
                 config=config
             )
             self._client = await client_context.__aenter__()
+            def _strip_expect_header(request, **kwargs):
+                request.headers.pop("Expect", None)
+
+            self._client.meta.events.register("before-send.s3.PutObject", _strip_expect_header)
             log.info(f"Conectado a S3 con éxito. Bucket por defecto: [{self.bucket_name}] | Endpoint: {self.endpoint_url}")
             return self._client
         except Exception as e:
@@ -48,7 +54,7 @@ class S3StorageRepository(BaseStorageRepository):
         """Escribe bytes en S3/R2 respetando rutas canónicas del Data Lake."""
         target_bucket = bucket or self.bucket_name
         clean_key = key.lstrip('/')
-        if clean_key.startswith(("raw/", "raw-data/", "processed/", "curated/", "compacted-data/")) or not self.prefix_raw_data:
+        if clean_key.startswith(("raw/", "raw-data/", "processed/", "curated/", "gold/", "compacted-data/")) or not self.prefix_raw_data:
             target_key = clean_key
         else:
             target_key = f"{self.prefix_raw_data.rstrip('/')}/{clean_key}"

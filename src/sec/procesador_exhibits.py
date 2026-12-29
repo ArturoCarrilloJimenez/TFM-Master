@@ -6,7 +6,7 @@ from typing import Any
 from articulos.models.base_nlp import SENTENCE_SPLIT_REGEX
 from articulos.models.sentiment.base_sentiment import EntradaSentimiento
 from config.settings import settings
-from sec.clasificador_estructural import SAFE_HARBOR_PATTERN, SUBSTANTIVE_METRICS_PATTERN
+from sec.clasificador_estructural import SAFE_HARBOR_PATTERN, SUBSTANTIVE_METRICS_PATTERN, clasificar_item_8k
 from shared.ids import generar_input_hash
 
 # Prioridad de ítems sustantivos del Form 8-K cuando un reporte declara múltiples secciones
@@ -48,15 +48,28 @@ TOC_LINE_PATTERN: re.Pattern[str] = re.compile(
 )
 
 
+_ITEM_NUM_ONLY_REGEX: re.Pattern[str] = re.compile(r"^\d+\.\d+$")
+
+
+def _normalizar_item_code(item: Any) -> str:
+    """Garantiza el prefijo estándar 'Item X.XX' en códigos de sección 8-K."""
+    limpio = str(item or "").strip()
+    if _ITEM_NUM_ONLY_REGEX.match(limpio):
+        return f"Item {limpio}"
+    return limpio
+
+
 def _resolver_item_padre(
     acc: str,
     filing_items: Any,
     items_por_acc: dict[str, list[str]],
 ) -> tuple[str, list[str]]:
     """Selecciona el ítem 8-K sustantivo de mayor prioridad para un `accession_number`."""
-    candidatos = sorted(set(items_por_acc.get(acc, [])))
+    candidatos = sorted(set(_normalizar_item_code(x) for x in items_por_acc.get(acc, []) if x))
     if not candidatos and filing_items:
-        candidatos = [x.strip() for x in str(filing_items).split(",") if x.strip()]
+        candidatos = sorted(
+            set(_normalizar_item_code(x) for x in str(filing_items).split(",") if x.strip())
+        )
 
     sustantivos = [it for it in candidatos if it != "Item 9.01"]
     if sustantivos:
@@ -76,7 +89,7 @@ def vincular_items_8k(
 
     for row in rows_8k:
         acc = str(row.get("accession_number") or "")
-        it = str(row.get("item") or "").strip()
+        it = _normalizar_item_code(row.get("item"))
         if acc and it:
             items_por_acc.setdefault(acc, []).append(it)
             desc_por_acc_item.setdefault((acc, it), str(row.get("item_description") or "")[:100])
@@ -124,6 +137,70 @@ def aplicar_embudo_estructural_sec(rows_rel: list[dict[str, Any]]) -> list[dict[
         if str(r.get("exhibit_type") or "").strip().upper() in PRIMARIOS_99
     }
     return [{**row, "funnel_stage": _clasificar_etapa_anexo(row, acc_con_primario_99)} for row in rows_rel]
+
+
+def _construir_registro_cuerpo_8k(
+    acc: str,
+    grupo: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Consolida los ítems de un filing 8-K sin anexos en una fila evaluable o neutra ($0)."""
+    base = grupo[0]
+    todos_items = sorted(set(_normalizar_item_code(r.get("item")) for r in grupo if r.get("item")))
+    sustantivos: list[tuple[int, str, str, str]] = []
+
+    for r in grupo:
+        it = _normalizar_item_code(r.get("item"))
+        if not it or it == "Item 9.01":
+            continue
+        desc = str(r.get("item_description") or "")
+        titular = f"[{r.get('ticker')}] {it}: {desc}"
+        content = str(r.get("content") or "")
+        cls = clasificar_item_8k(it, titular, content)
+        if cls["category"] == "substantive_body":
+            sustantivos.append((_ITEM_RANK_MAP.get(it, 999), it, desc, content))
+
+    if sustantivos:
+        sustantivos.sort(key=lambda x: x[0])
+        _, linked_item, linked_desc, _ = sustantivos[0]
+        cuerpo_unido = "\n".join(s[3] for s in sustantivos if s[3].strip())
+        stage = "llm_target_body"
+    else:
+        non_901 = [it for it in todos_items if it != "Item 9.01"]
+        linked_item = min(non_901, key=lambda x: _ITEM_RANK_MAP.get(x, 999)) if non_901 else (todos_items[0] if todos_items else "Item 8.01")
+        linked_desc = str(base.get("item_description") or "")
+        cuerpo_unido = ""
+        stage = "deterministic_neutral_body"
+
+    return {
+        "accession_number": acc,
+        "ticker": str(base.get("ticker") or ""),
+        "company_name": str(base.get("company_name") or ""),
+        "filing_date": str(base.get("filing_date") or "")[:10],
+        "report_date": str(base.get("report_date") or "")[:10],
+        "acceptance_date_time": str(base.get("acceptance_date_time") or ""),
+        "linked_item": linked_item,
+        "linked_item_desc": linked_desc[:100],
+        "resolved_8k_items": ", ".join(todos_items) if todos_items else linked_item,
+        "exhibit_type": "PRIMARY_8K",
+        "exhibit_family": "BODY_8K",
+        "exhibit_description": linked_desc[:100],
+        "content": cuerpo_unido,
+        "funnel_stage": stage,
+    }
+
+
+def extraer_filings_sin_anexo(
+    rows_8k: list[dict[str, Any]],
+    acc_cubiertos: set[str],
+) -> list[dict[str, Any]]:
+    """Rescata filings 8-K ausentes de la rama de anexos clasificándolos vía `clasificar_item_8k`."""
+    por_acc: dict[str, list[dict[str, Any]]] = {}
+    for row in rows_8k:
+        acc = str(row.get("accession_number") or "")
+        if acc and acc not in acc_cubiertos:
+            por_acc.setdefault(acc, []).append(row)
+
+    return [_construir_registro_cuerpo_8k(acc, grupo) for acc, grupo in por_acc.items()]
 
 
 def _extraer_ventana_anexo(content: str, exhibit_type: str, scan_window: int) -> str:

@@ -14,9 +14,11 @@ from articulos.etl_multisource import normalizar_fechas_ny
 from articulos.models.sentiment import AnthropicSentimentEngine
 from sec.procesador_exhibits import (
     aplicar_embudo_estructural_sec,
+    extraer_filings_sin_anexo,
     preparar_entradas_sec,
     vincular_items_8k,
 )
+from shared.ids import generar_record_id
 from shared.logging import Logger
 from shared.parquet_cache import (
     cargar_parquet_cache,
@@ -24,6 +26,7 @@ from shared.parquet_cache import (
     guardar_parquet_cache,
     guardar_parquet_local_y_r2,
 )
+from shared.tickets import TICKETS
 
 logger = Logger("ETLSentimientosSEC")
 
@@ -38,6 +41,11 @@ DEFAULT_SEC_BATCH_STATE: Path = Path("data/sec_anthropic_batch_state.json")
 
 DEFAULT_SEC_OUTPUT_S3_KEY: str = "processed/sec/8k-exhibits-sentiment-2010-2023.parquet"
 DEFAULT_SEC_OUTPUT_LOCAL: Path = Path("data/sec_exhibits_sentiment.parquet")
+
+DEFAULT_10K_10Q_S3_KEY: str = "raw/sec/10k-10q-2010-2023.parquet"
+DEFAULT_10K_10Q_LOCAL: Path = Path("data/raw/sec/10k-10q-2010-2023.parquet")
+DEFAULT_SEC_10K_10Q_OUTPUT_S3_KEY: str = "processed/sec/10k-10q-2010-2023.parquet"
+DEFAULT_SEC_10K_10Q_OUTPUT_LOCAL: Path = Path("data/sec_10k_10q_silver.parquet")
 
 # Tarifas oficiales Claude Haiku 5.5 con descuento Batch API -50% (USD por 1M tokens)
 BATCH_IN_USD_1M: float = 0.05
@@ -57,11 +65,36 @@ class SecETLPaths:
     output_local: Path = DEFAULT_SEC_OUTPUT_LOCAL
     output_s3_key: str = DEFAULT_SEC_OUTPUT_S3_KEY
     batch_state_path: Path = DEFAULT_SEC_BATCH_STATE
+    raw_10k_10q_local: Path = DEFAULT_10K_10Q_LOCAL
+    raw_10k_10q_s3_key: str = DEFAULT_10K_10Q_S3_KEY
+    output_10k_10q_local: Path = DEFAULT_SEC_10K_10Q_OUTPUT_LOCAL
+    output_10k_10q_s3_key: str = DEFAULT_SEC_10K_10Q_OUTPUT_S3_KEY
 
 
 def estimar_coste_batch_sec_usd(n_items: int, avg_in_tok: float = 662.0, avg_out_tok: float = 178.0) -> float:
     """Estima el coste USD en modo Anthropic Batch (-50%) usando el consumo medio medido en el piloto SEC."""
     return ((n_items * avg_in_tok) / 1e6) * BATCH_IN_USD_1M + ((n_items * avg_out_tok) / 1e6) * BATCH_OUT_USD_1M
+
+
+def _normalizar_probabilidades(p_pos: float, p_neg: float, p_neu: float) -> tuple[float, float, float]:
+    """Renormaliza las probabilidades de sentimiento si su suma se desvía >0.01 de 1.0."""
+    vals = [max(0.0, float(p_pos)), max(0.0, float(p_neg)), max(0.0, float(p_neu))]
+    total = sum(vals)
+    if total > 0 and abs(total - 1.0) > 0.01:
+        p0 = round(vals[0] / total, 4)
+        p1 = round(vals[1] / total, 4)
+        p2 = round(max(0.0, 1.0 - p0 - p1), 4)
+        return p0, p1, p2
+    return vals[0], vals[1], vals[2]
+
+
+def _resolver_entidad_canonica(row: dict[str, Any]) -> tuple[str, str, str]:
+    """Resuelve `(ticker, company_name, cik)` canónicos desde `shared.tickets.TICKETS`."""
+    ticker = str(row.get("ticker") or "").strip().upper()
+    meta = TICKETS.get(ticker, {})
+    company_name = str(meta.get("name") or row.get("company_name") or "")
+    cik = str(meta.get("cik") or "")
+    return ticker, company_name, cik
 
 
 def _registro_salida_sec(
@@ -71,29 +104,36 @@ def _registro_salida_sec(
 ) -> dict[str, Any]:
     """Construye una fila homogénea SEC + sentimiento compatible con la capa Gold de artículos."""
     stage = str(row.get("funnel_stage") or "")
+    acc = str(row.get("accession_number") or "")
+    ticker, company_name, cik = _resolver_entidad_canonica(row)
+    exhibit_type = str(row.get("exhibit_type") or "")
+    source_ref = str(row.get("exhibit_url") or row.get("document_url") or exhibit_type).strip()
     out = {
-        "accession_number": str(row.get("accession_number") or ""),
-        "ticker": str(row.get("ticker") or ""),
-        "company_name": str(row.get("company_name") or ""),
+        "record_id": generar_record_id(ticker, acc, source_ref),
+        "accession_number": acc,
+        "ticker": ticker,
+        "company_name": company_name,
+        "cik": cik,
         "filing_date": str(row.get("filing_date") or ""),
         "report_date": str(row.get("report_date") or "")[:10],
         "acceptance_date_time": str(row.get("acceptance_date_time") or ""),
         "linked_item": str(row.get("linked_item") or ""),
         "resolved_8k_items": str(row.get("resolved_8k_items") or ""),
-        "exhibit_type": str(row.get("exhibit_type") or ""),
+        "exhibit_type": exhibit_type,
         "exhibit_family": str(row.get("exhibit_family") or ""),
         "exhibit_description": str(row.get("exhibit_description") or ""),
         "funnel_stage": stage,
         "input_hash": input_hash,
     }
     if sent is not None:
+        p_pos, p_neg, p_neu = _normalizar_probabilidades(sent["p_pos"], sent["p_neg"], sent["p_neu"])
         out.update(
             {
                 "sentiment_label": int(sent["sentiment_label"]),
                 "sentiment_score": float(sent["sentiment_score"]),
-                "p_pos": float(sent["p_pos"]),
-                "p_neg": float(sent["p_neg"]),
-                "p_neu": float(sent["p_neu"]),
+                "p_pos": p_pos,
+                "p_neg": p_neg,
+                "p_neu": p_neu,
                 "sentiment_motivo": str(sent["sentiment_motivo"]),
                 "sentiment_model": str(sent["sentiment_model"]),
                 "sentiment_prompt_ver": str(sent["sentiment_prompt_ver"]),
@@ -171,6 +211,19 @@ async def _recolectar_batch_sec(
         await asyncio.sleep(poll_interval_s)
 
 
+def _normalizar_timestamps_sec(registros: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Normaliza `acceptance_date_time` (con fallback a `filing_date`) a America/New_York."""
+    if not registros:
+        return []
+    df_norm = pd.DataFrame(registros)
+    df_norm["_ts_src"] = df_norm["acceptance_date_time"].where(
+        df_norm["acceptance_date_time"].astype(str).str.strip() != "",
+        df_norm["filing_date"].astype(str).str.slice(0, 10) + "T00:00:00.000Z",
+    )
+    df_norm = normalizar_fechas_ny(df_norm, source_col="_ts_src", preserve_utc_str_col=None).drop(columns=["_ts_src"])
+    return df_norm.to_dict(orient="records")
+
+
 def _consolidar_registros_sec(
     llm_rows: list[dict[str, Any]],
     row_hashes: list[str],
@@ -182,18 +235,56 @@ def _consolidar_registros_sec(
         _registro_salida_sec(row, sent=cache_actual.get(h), input_hash=h)
         for row, h in zip(llm_rows, row_hashes)
     ] + [_registro_salida_sec(row, sent=None, input_hash="") for row in det_neutral_rows]
+    return _normalizar_timestamps_sec(registros_finales)
 
-    if not registros_finales:
-        return []
 
-    df_norm = pd.DataFrame(registros_finales)
-    # Fallback a filing_date (ISO medianoche UTC) si faltara acceptance_date_time en pandas 3
-    df_norm["_ts_src"] = df_norm["acceptance_date_time"].where(
-        df_norm["acceptance_date_time"].astype(str).str.strip() != "",
-        df_norm["filing_date"].astype(str).str.slice(0, 10) + "T00:00:00.000Z",
+def _normalizar_10k_10q_silver(rows_10k: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Deduplica por `accession_number`, selecciona columnas Silver y normaliza timestamps NY."""
+    vistos: set[str] = set()
+    limpios: list[dict[str, Any]] = []
+    for row in rows_10k:
+        acc = str(row.get("accession_number") or "").strip()
+        if not acc or acc in vistos:
+            continue
+        vistos.add(acc)
+        ticker, company_name, cik = _resolver_entidad_canonica(row)
+        form = str(row.get("form") or "")
+        limpios.append(
+            {
+                "record_id": generar_record_id(ticker, acc, form),
+                "accession_number": acc,
+                "ticker": ticker,
+                "company_name": company_name,
+                "cik": cik,
+                "form": form,
+                "filing_date": str(row.get("filing_date") or "")[:10],
+                "report_date": str(row.get("report_date") or "")[:10],
+                "acceptance_date_time": str(row.get("acceptance_date_time") or ""),
+            }
+        )
+    return _normalizar_timestamps_sec(limpios)
+
+
+async def publicar_silver_10k_10q(paths: SecETLPaths | None = None) -> dict[str, Any]:
+    """Promociona `raw/sec/10k-10q-2010-2023.parquet` a Silver con normalización horaria NY (coste $0)."""
+    p = paths or SecETLPaths()
+    rows_raw = await cargar_parquet_local_o_r2(p.raw_10k_10q_local, p.raw_10k_10q_s3_key, nombre="10k-10q")
+    if not rows_raw:
+        raise RuntimeError("No se pudo cargar el parquet Bronze 10k-10q desde disco local ni desde R2.")
+
+    silver_rows = _normalizar_10k_10q_silver(rows_raw)
+    await guardar_parquet_local_y_r2(
+        silver_rows, p.output_10k_10q_local, p.output_10k_10q_s3_key, nombre="sec_10k_10q_silver"
     )
-    df_norm = normalizar_fechas_ny(df_norm, source_col="_ts_src", preserve_utc_str_col=None).drop(columns=["_ts_src"])
-    return df_norm.to_dict(orient="records")
+    logger.info(
+        f"Silver SEC 10-K/10-Q publicado -> {len(silver_rows):,} filings en [{p.output_10k_10q_s3_key}]."
+    )
+    return {
+        "status": "completed",
+        "total_10k_10q_rows": len(silver_rows),
+        "output_local": str(p.output_10k_10q_local),
+        "output_s3_key": p.output_10k_10q_s3_key,
+    }
 
 
 async def ejecutar_sentimiento_sec(
@@ -216,8 +307,28 @@ async def ejecutar_sentimiento_sec(
         raise RuntimeError("No se pudieron cargar los parquets SEC desde disco local ni desde R2.")
 
     rel_rows = aplicar_embudo_estructural_sec(vincular_items_8k(rows_ex, rows_8k))
-    llm_rows = [r for r in rel_rows if r["funnel_stage"] == "llm_target"]
-    det_neutral_rows = [r for r in rel_rows if r["funnel_stage"] == "deterministic_neutral_legal_debt"]
+    acc_cubiertos = {
+        str(r.get("accession_number") or "")
+        for r in rel_rows
+        if r["funnel_stage"] in {"llm_target", "deterministic_neutral_legal_debt"}
+    }
+    body_rows = extraer_filings_sin_anexo(rows_8k, acc_cubiertos)
+    all_rows = rel_rows + body_rows
+
+    # Sin asunción de neutralidad heurística: todos los registros no duplicados/vacíos pasan por LLM
+    # (reciclando caché existente y dejando fuera solo `dedup_secondary_ex99` y `discard_empty_or_error`).
+    llm_rows = [
+        r
+        for r in all_rows
+        if r["funnel_stage"]
+        in {
+            "llm_target",
+            "llm_target_body",
+            "deterministic_neutral_legal_debt",
+            "deterministic_neutral_body",
+        }
+    ]
+    det_neutral_rows: list[dict[str, Any]] = []
 
     llm = engine or AnthropicSentimentEngine(prompt_version="sec_v2_rules", domain="sec")
     cache_actual = dict(cache_map) if cache_map is not None else await cargar_parquet_cache("input_hash", p.cache_local, p.cache_s3_key)
@@ -283,6 +394,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--exhibits-s3-key", default=DEFAULT_EXHIBITS_S3_KEY, help="Clave R2 Bronze de anexos 8-K.")
     parser.add_argument("--items-8k-s3-key", default=DEFAULT_8K_ITEMS_S3_KEY, help="Clave R2 Bronze de ítems 8-K.")
     parser.add_argument("--output-s3-key", default=DEFAULT_SEC_OUTPUT_S3_KEY, help="Clave R2 Silver destino.")
+    parser.add_argument("--raw-10k-10q-s3-key", default=DEFAULT_10K_10Q_S3_KEY, help="Clave R2 Bronze 10-K/10-Q.")
+    parser.add_argument("--output-10k-10q-s3-key", default=DEFAULT_SEC_10K_10Q_OUTPUT_S3_KEY, help="Clave R2 Silver 10-K/10-Q.")
     parser.add_argument("--dry-run", action="store_true", help="Simula conteos y coste estimado sin llamar APIs ni escribir R2.")
     parser.add_argument("--realtime", action="store_true", help="Usa inferencia síncrona en lugar de Batch API (-50%%).")
     parser.add_argument("--step", choices=["all", "prepare", "submit", "collect"], default="all")
@@ -290,6 +403,16 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--poll-interval", type=int, default=30)
     parser.add_argument("--no-wait", action="store_true")
     parser.add_argument("--batch-id", type=str, default=None)
+    parser.add_argument(
+        "--only-10kq",
+        action="store_true",
+        help="Publica únicamente el catálogo Silver 10-K/10-Q (coste $0, sin ejecutar 8-K).",
+    )
+    parser.add_argument(
+        "--include-10kq",
+        action="store_true",
+        help="Publica también el catálogo Silver 10-K/10-Q tras consolidar los 8-K.",
+    )
     args = parser.parse_args(argv)
 
     default_paths = SecETLPaths()
@@ -312,7 +435,24 @@ def main(argv: list[str] | None = None) -> None:
             if args.output_s3_key == DEFAULT_SEC_OUTPUT_S3_KEY
             else Path("data") / Path(args.output_s3_key).name
         ),
+        raw_10k_10q_s3_key=args.raw_10k_10q_s3_key,
+        raw_10k_10q_local=(
+            default_paths.raw_10k_10q_local
+            if args.raw_10k_10q_s3_key == DEFAULT_10K_10Q_S3_KEY
+            else Path("data") / Path(args.raw_10k_10q_s3_key).name
+        ),
+        output_10k_10q_s3_key=args.output_10k_10q_s3_key,
+        output_10k_10q_local=(
+            default_paths.output_10k_10q_local
+            if args.output_10k_10q_s3_key == DEFAULT_SEC_10K_10Q_OUTPUT_S3_KEY
+            else Path("data") / Path(args.output_10k_10q_s3_key).name
+        ),
     )
+
+    if args.only_10kq:
+        res_10k = asyncio.run(publicar_silver_10k_10q(paths=paths))
+        logger.info(f"Resultado Silver 10-K/10-Q: {res_10k}")
+        return
 
     res = asyncio.run(
         ejecutar_sentimiento_sec(
@@ -326,6 +466,8 @@ def main(argv: list[str] | None = None) -> None:
             paths=paths,
         )
     )
+    if args.include_10kq and not args.dry_run:
+        res["silver_10k_10q"] = asyncio.run(publicar_silver_10k_10q(paths=paths))
     logger.info(f"Resultado ETL SEC: { {k: v for k, v in res.items() if k != 'cache_map'} }")
 
 

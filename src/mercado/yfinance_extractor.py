@@ -13,7 +13,7 @@ from shared.tickets import TICKETS
 logger = Logger("YFinanceExtractor")
 
 BANCOS_TICKERS_DEFAULT: list[str] = list(TICKETS.keys())
-MACRO_TICKERS_DEFAULT: list[str] = ["^VIX", "^GSPC", "^TNX", "^IRX"]
+MACRO_TICKERS_DEFAULT: list[str] = ["^VIX", "^GSPC", "^TNX", "^IRX", "HYG", "LQD", "KRE", "TLT"]
 DEFAULT_START_DATE: str = "2009-01-01"
 DEFAULT_END_DATE: str = "2024-01-01"
 
