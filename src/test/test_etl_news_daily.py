@@ -188,6 +188,7 @@ async def test_daily_news_etl_single_step_run_end_to_end():
 
     storage = AsyncMock()
     storage.save = AsyncMock(side_effect=lambda key, body: tfm_bucket.__setitem__(key, body))
+    storage.get = AsyncMock(side_effect=lambda key: tfm_bucket[key])
     storage.close = AsyncMock()
 
     scraper_storage = AsyncMock()
@@ -274,7 +275,7 @@ async def test_daily_news_etl_single_step_run_end_to_end():
     assert dry["scrape_tasks_count"] == 1
     assert len(tfm_bucket) == 0
 
-    # Ejecución completa en 1 paso sin Benzinga (sin manifiestos en R2)
+    # Ejecución completa en 1 paso sin Benzinga -> raw/news/news_2026.parquet
     res = await etl.run(
         run_id="news-test-01",
         deadline_seconds=210,
@@ -284,8 +285,20 @@ async def test_daily_news_etl_single_step_run_end_to_end():
     )
     assert res["status"] == "SUCCESS"
     assert res["scraper_status"] == "READY"
+    assert res["rows_new"] == 3
     assert res["rows_saved"] == 3
-    assert list(tfm_bucket.keys()) == ["raw/news_daily/year=2026/month=12/day=14/part.parquet"]
+    assert list(tfm_bucket.keys()) == ["raw/news/news_2026.parquet"]
+
+    # Re-ejecutar el día siguiente con los mismos artículos hace append idempotente sin duplicar
+    res2 = await etl.run(
+        run_id="news-test-02",
+        deadline_seconds=210,
+        target_date="2026-12-15",
+        enable_benzinga=False,
+        poll_interval_s=0.01,
+    )
+    assert res2["rows_saved"] == 3
+    assert res2["bronze_key"] == "raw/news/news_2026.parquet"
 
     saved_rows = compactor.decompact(tfm_bucket[res["bronze_key"]])
     jpm_saved = next(r for r in saved_rows if r["ticker"] == "JPM")

@@ -203,3 +203,22 @@ def test_main_block():
 
         mock_extract.assert_called_once()
         mock_save.assert_called_once_with(mock_df)
+
+
+def test_normalizar_fechas_ny_handles_dst_transitions():
+    """Valida que fechas exactas en transiciones DST (ambigua/inexistente en NY) no fallen en tz_localize."""
+    from articulos.etl_multisource import normalizar_fechas_ny
+
+    df = pd.DataFrame(
+        {
+            "date": [
+                "2026-11-01 01:20:00",  # Hora ambigua al localizar si no se normaliza a medianoche
+                "2026-03-08 02:30:00",  # Hora inexistente en primavera NY
+                "2026-11-01 00:00:00",  # date_only real
+            ]
+        }
+    )
+    out = normalizar_fechas_ny(df, source_col="date")
+    assert len(out) == 3
+    assert list(out["has_exact_time"]) == [True, True, False]
+    assert out.loc[2, "market_session"] == "date_only"

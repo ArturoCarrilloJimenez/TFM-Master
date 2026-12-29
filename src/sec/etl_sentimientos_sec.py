@@ -280,6 +280,9 @@ async def ejecutar_sentimiento_sec(
 def main(argv: list[str] | None = None) -> None:
     """Punto de entrada CLI para ejecutar el ETL independiente de sentimiento SEC Form 8-K."""
     parser = argparse.ArgumentParser(description="ETL de sentimiento LLM para anexos SEC Form 8-K.")
+    parser.add_argument("--exhibits-s3-key", default=DEFAULT_EXHIBITS_S3_KEY, help="Clave R2 Bronze de anexos 8-K.")
+    parser.add_argument("--items-8k-s3-key", default=DEFAULT_8K_ITEMS_S3_KEY, help="Clave R2 Bronze de ítems 8-K.")
+    parser.add_argument("--output-s3-key", default=DEFAULT_SEC_OUTPUT_S3_KEY, help="Clave R2 Silver destino.")
     parser.add_argument("--dry-run", action="store_true", help="Simula conteos y coste estimado sin llamar APIs ni escribir R2.")
     parser.add_argument("--realtime", action="store_true", help="Usa inferencia síncrona en lugar de Batch API (-50%%).")
     parser.add_argument("--step", choices=["all", "prepare", "submit", "collect"], default="all")
@@ -288,6 +291,28 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--no-wait", action="store_true")
     parser.add_argument("--batch-id", type=str, default=None)
     args = parser.parse_args(argv)
+
+    default_paths = SecETLPaths()
+    paths = SecETLPaths(
+        exhibits_s3_key=args.exhibits_s3_key,
+        exhibits_local=(
+            default_paths.exhibits_local
+            if args.exhibits_s3_key == DEFAULT_EXHIBITS_S3_KEY
+            else Path("data") / Path(args.exhibits_s3_key).name
+        ),
+        items_8k_s3_key=args.items_8k_s3_key,
+        items_8k_local=(
+            default_paths.items_8k_local
+            if args.items_8k_s3_key == DEFAULT_8K_ITEMS_S3_KEY
+            else Path("data") / Path(args.items_8k_s3_key).name
+        ),
+        output_s3_key=args.output_s3_key,
+        output_local=(
+            default_paths.output_local
+            if args.output_s3_key == DEFAULT_SEC_OUTPUT_S3_KEY
+            else Path("data") / Path(args.output_s3_key).name
+        ),
+    )
 
     res = asyncio.run(
         ejecutar_sentimiento_sec(
@@ -298,6 +323,7 @@ def main(argv: list[str] | None = None) -> None:
             wait=not args.no_wait,
             poll_interval_s=args.poll_interval,
             batch_id=args.batch_id,
+            paths=paths,
         )
     )
     logger.info(f"Resultado ETL SEC: { {k: v for k, v in res.items() if k != 'cache_map'} }")

@@ -397,6 +397,10 @@ class MercadoSilverETL:
 
 
 async def run_silver_pipeline(
+    stocks_bronze_key: str = DEFAULT_STOCKS_S3_KEY,
+    macro_bronze_key: str = DEFAULT_MACRO_S3_KEY,
+    stocks_silver_key: str = DEFAULT_SILVER_STOCKS_S3_KEY,
+    macro_silver_key: str = DEFAULT_SILVER_MACRO_S3_KEY,
     dry_run: bool = False,
     save_local: bool = True,
 ) -> dict[str, dict[str, Any]]:
@@ -404,6 +408,10 @@ async def run_silver_pipeline(
     etl = MercadoSilverETL()
     try:
         return await etl.ejecutar(
+            stocks_bronze_key=stocks_bronze_key,
+            macro_bronze_key=macro_bronze_key,
+            stocks_silver_key=stocks_silver_key,
+            macro_silver_key=macro_silver_key,
             stocks_local_path=DEFAULT_SILVER_STOCKS_LOCAL_PATH if save_local else None,
             macro_local_path=DEFAULT_SILVER_MACRO_LOCAL_PATH if save_local else None,
             dry_run=dry_run,
@@ -416,6 +424,10 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="ETL Silver de mercado (yfinance): stocks + macro atómicos sin ventanas móviles."
     )
+    parser.add_argument("--stocks-bronze-key", default=DEFAULT_STOCKS_S3_KEY, help="Clave R2 Bronze de stocks.")
+    parser.add_argument("--macro-bronze-key", default=DEFAULT_MACRO_S3_KEY, help="Clave R2 Bronze de macro.")
+    parser.add_argument("--stocks-silver-key", default=DEFAULT_SILVER_STOCKS_S3_KEY, help="Clave R2 Silver de stocks.")
+    parser.add_argument("--macro-silver-key", default=DEFAULT_SILVER_MACRO_S3_KEY, help="Clave R2 Silver de macro.")
     parser.add_argument("--dry-run", action="store_true", help="Ejecuta validaciones sin escribir en disco ni R2.")
     parser.add_argument("--no-local-backup", action="store_true", help="No guarda copia local en data/ (útil en Lambda).")
     return parser.parse_args()
@@ -423,4 +435,13 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = _parse_args()
-    asyncio.run(run_silver_pipeline(dry_run=args.dry_run, save_local=not args.no_local_backup))
+    asyncio.run(
+        run_silver_pipeline(
+            stocks_bronze_key=args.stocks_bronze_key,
+            macro_bronze_key=args.macro_bronze_key,
+            stocks_silver_key=args.stocks_silver_key,
+            macro_silver_key=args.macro_silver_key,
+            dry_run=args.dry_run,
+            save_local=not args.no_local_backup,
+        )
+    )

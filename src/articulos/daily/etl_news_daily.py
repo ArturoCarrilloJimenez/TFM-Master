@@ -43,7 +43,7 @@ logger = Logger("DailyNewsETL")
 DEFAULT_JOB_ID = "tfm-news-daily"
 DEFAULT_DEADLINE_SECONDS = 210
 DEFAULT_LOOKBACK_HOURS = 28.0
-BRONZE_DAILY_PREFIX = "raw/news_daily"
+BRONZE_NEWS_PREFIX = "raw/news"
 
 NEWS_EXCLUDE_SELECTORS: list[str] = [
     "script",
@@ -140,6 +140,7 @@ def build_article_scraper_task(article: DiscoveredArticle) -> ScraperTask:
         max_retries=2,
         context={
             "ticker": article.ticker,
+            "original_url": canonicalize_url(article.url),
             "source_dataset": article.source_dataset,
             "publisher": article.publisher,
             "published_utc": article.published_utc,
@@ -315,24 +316,72 @@ class DailyNewsETL:
         self.compactor = compactor or get_compactor()
 
     @staticmethod
+    def bronze_key_for_year(year: int) -> str:
+        """Devuelve la clave anual consolidada (`raw/news/news_{YYYY}.parquet`) evitando small files."""
+        return f"{BRONZE_NEWS_PREFIX}/news_{year:04d}.parquet"
+
+    @staticmethod
     def bronze_key_for_date(target_date: str) -> str:
-        """Devuelve la clave particionada Hive (`year=YYYY/month=MM/day=DD/part.parquet`) en R2."""
+        """Resuelve la clave anual `raw/news/news_{YYYY}.parquet` correspondiente a `target_date`."""
         dt = datetime.strptime(target_date, "%Y-%m-%d")
-        return f"{BRONZE_DAILY_PREFIX}/year={dt.year:04d}/month={dt.month:02d}/day={dt.day:02d}/part.parquet"
+        return DailyNewsETL.bronze_key_for_year(dt.year)
+
+    @staticmethod
+    def merge_yearly_bronze(
+        existing_rows: list[dict[str, Any]],
+        new_df: pd.DataFrame,
+    ) -> pd.DataFrame:
+        """Fusiona las filas nuevas con el Parquet anual existente deduplicando por `record_id`."""
+        if not existing_rows:
+            return new_df[BRONZE_COLUMNS].sort_values("datetime").reset_index(drop=True) if not new_df.empty else pd.DataFrame(columns=BRONZE_COLUMNS)
+
+        existing_df = pd.DataFrame(existing_rows)
+        if new_df.empty:
+            return existing_df[BRONZE_COLUMNS].sort_values("datetime").reset_index(drop=True)
+
+        combined = pd.concat([existing_df[BRONZE_COLUMNS], new_df[BRONZE_COLUMNS]], ignore_index=True)
+        # Preferir la fila con cuerpo más largo si un record_id entra primero como fallback y luego raspado
+        combined["_body_len"] = combined["article"].fillna("").astype(str).str.len()
+        combined = combined.sort_values(["_body_len", "datetime"], ascending=[False, True])
+        combined = combined.drop_duplicates(subset=["record_id"], keep="first")
+        combined = combined.drop(columns=["_body_len"]).sort_values("datetime").reset_index(drop=True)
+        return combined[BRONZE_COLUMNS]
+
+    async def _load_existing_yearly_rows(self, bronze_key: str) -> list[dict[str, Any]]:
+        """Carga el Parquet anual existente desde R2 si existe; devuelve `[]` si es el primer día del año."""
+        try:
+            raw_bytes = await self.storage.get(bronze_key)
+            return self.compactor.decompact(raw_bytes)
+        except Exception as exc:
+            logger.info(f"No existe aún '{bronze_key}' en R2 (se creará nuevo): {type(exc).__name__}")
+            return []
 
     async def _load_scraped_articles(
         self,
         parquet_files: list[str],
     ) -> tuple[dict[str, str], dict[str, str]]:
-        """Descarga los Parquets compactados del scraper devolviendo `(bodies_by_url, titles_by_url)`."""
+        """Descarga los Parquets compactados del scraper devolviendo `(bodies_by_url, titles_by_url)`.
+
+        Indexa tanto por `url` final como por `context.original_url` para tolerar redirecciones 302
+        (ej. `finnhub.io/api/news?id=...`).
+        """
         bodies_by_url: dict[str, str] = {}
         titles_by_url: dict[str, str] = {}
         for key in parquet_files:
             records = self.compactor.decompact(await self.scraper_storage.get(key))
             for rec in records:
-                url = canonicalize_url(str(rec.get("url") or ""))
-                if not url:
+                final_url = canonicalize_url(str(rec.get("url") or ""))
+                ctx = rec.get("context")
+                if isinstance(ctx, str):
+                    try:
+                        ctx = json.loads(ctx)
+                    except json.JSONDecodeError:
+                        ctx = {}
+                orig_url = canonicalize_url(str((ctx or {}).get("original_url") or ""))
+                candidate_urls = [u for u in (orig_url, final_url) if u]
+                if not candidate_urls:
                     continue
+
                 data = rec.get("data")
                 if isinstance(data, str):
                     try:
@@ -343,10 +392,11 @@ class DailyNewsETL:
                     continue
                 body = _flatten_field(data.get("body_text"))
                 title = _flatten_field(data.get("title"))
-                if body and len(body) > len(bodies_by_url.get(url, "")):
-                    bodies_by_url[url] = body
-                if title and url not in titles_by_url:
-                    titles_by_url[url] = title
+                for u in candidate_urls:
+                    if body and len(body) > len(bodies_by_url.get(u, "")):
+                        bodies_by_url[u] = body
+                    if title and u not in titles_by_url:
+                        titles_by_url[u] = title
         return bodies_by_url, titles_by_url
 
     async def _discover_benzinga_articles(
@@ -448,12 +498,15 @@ class DailyNewsETL:
             if parquet_files:
                 scraped_bodies, scraped_titles = await self._load_scraped_articles(parquet_files)
 
-        df_bronze = build_bronze_dataframe(articles, scraped_bodies, scraped_titles)
+        df_new = build_bronze_dataframe(articles, scraped_bodies, scraped_titles)
         resolved_date = target_date or datetime.now(timezone.utc).strftime("%Y-%m-%d")
         bronze_key = self.bronze_key_for_date(resolved_date)
 
-        if not df_bronze.empty:
-            parquet_bytes = self.compactor.compact(df_bronze.to_dict(orient="records"), compression="ZSTD")
+        existing_rows = await self._load_existing_yearly_rows(bronze_key)
+        df_merged = self.merge_yearly_bronze(existing_rows, df_new)
+
+        if not df_merged.empty:
+            parquet_bytes = self.compactor.compact(df_merged.to_dict(orient="records"), compression="ZSTD")
             await self.storage.save(key=bronze_key, body=parquet_bytes)
 
         return {
@@ -463,7 +516,8 @@ class DailyNewsETL:
             "discovered_count": len(articles),
             "scrape_tasks_count": len(tasks),
             "scraped_urls_loaded": len(scraped_bodies),
-            "rows_saved": len(df_bronze),
+            "rows_new": len(df_new),
+            "rows_saved": len(df_merged),
             "bronze_key": bronze_key,
         }
 

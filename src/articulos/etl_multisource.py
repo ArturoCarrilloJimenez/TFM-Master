@@ -64,7 +64,7 @@ def normalizar_fechas_ny(
 
     has_exact = ~((dt_utc.dt.hour == 0) & (dt_utc.dt.minute == 0) & (dt_utc.dt.second == 0))
     dt_converted = dt_utc.dt.tz_convert(MARKET_TZ)
-    dt_midnight_ny = dt_utc.dt.tz_localize(None).dt.tz_localize(MARKET_TZ)
+    dt_midnight_ny = dt_utc.dt.normalize().dt.tz_localize(None).dt.tz_localize(MARKET_TZ)
     dt_ny = dt_converted.where(has_exact, dt_midnight_ny)
 
     mins_ny = dt_ny.dt.hour * 60 + dt_ny.dt.minute
