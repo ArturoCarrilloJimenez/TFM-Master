@@ -2,8 +2,10 @@
 
 from datetime import datetime, timezone
 import json
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
+import pandas as pd
 import pytest
 
 from articulos.daily.discovery import (
@@ -15,6 +17,8 @@ from articulos.daily.discovery import (
 from articulos.daily.etl_news_daily import (
     BRONZE_COLUMNS,
     DailyNewsETL,
+    _async_main,
+    _parse_args,
     build_article_scraper_task,
     build_benzinga_index_tasks,
     build_bronze_dataframe,
@@ -373,3 +377,256 @@ def test_build_article_scraper_task_selects_domain_config():
     assert task.parser_type == "dynamic_playwright"
     assert task.fixed_sleep_s == 3.0
     assert task.exclude_selectors is None
+
+
+def test_discovery_helpers_edge_cases():
+    assert canonicalize_url("") == ""
+    assert canonicalize_url("not-a-url") == "not-a-url"
+    assert parse_rss_datetime_to_utc(None) is None
+    assert parse_rss_datetime_to_utc("") is None
+    assert parse_rss_datetime_to_utc("2026-12-14T13:15:00Z") == datetime(2026, 12, 14, 13, 15, 0, tzinfo=timezone.utc)
+    assert parse_rss_datetime_to_utc("2026-12-14T13:15:00") == datetime(2026, 12, 14, 13, 15, 0, tzinfo=timezone.utc)
+
+    # XML inválido devuelve lista vacía sin lanzar
+    assert NewsDiscoveryAdapter.parse_rss_xml("<broken><xml", "JPM", "yahoo_rss", "Yahoo", True) == []
+
+    # _google_news_query y _rss_feeds
+    adapter = NewsDiscoveryAdapter(
+        finnhub_api_key="k",
+        scrape_nasdaq_body=True,
+        enable_seekingalpha_rss=True,
+        enable_google_news_rss=True,
+    )
+    assert "Citigroup" in adapter._google_news_query("C")
+    assert "JPM+stock" in adapter._google_news_query("JPM")
+    feeds = adapter._rss_feeds("JPM")
+    assert [f[0] for f in feeds] == ["yahoo_rss", "nasdaq_rss", "seekingalpha_rss", "google_news_rss"]
+    assert feeds[1][3] is True and feeds[1][4] == "dynamic_playwright"
+
+    # parse_talkmarkets_html filtra cortos/duplicados y respeta max_links
+    tm_html = (
+        '<a href="/article/short">Short</a>'
+        '<a href="/article/a-1">First Valid TalkMarkets Article Title</a>'
+        '<a href="/article/a-1">Duplicate First Valid TalkMarkets Article</a>'
+        '<a href="/article/a-2">Second Valid TalkMarkets Article Title</a>'
+    )
+    tm_arts = NewsDiscoveryAdapter.parse_talkmarkets_html(tm_html, "JPM", max_links=1)
+    assert len(tm_arts) == 1
+
+    # parse_finnhub_json omite elementos vacíos o vídeos
+    fh = NewsDiscoveryAdapter.parse_finnhub_json(
+        [
+            {"headline": "", "url": "https://reuters.com/1"},
+            {"headline": "Video", "url": "https://reuters.com/video/1"},
+        ],
+        "JPM",
+    )
+    assert fh == []
+
+    # filter_and_deduplicate tolera fecha inválida
+    bad_art = DiscoveredArticle("JPM", "Bad date", "https://reuters.com/x", "invalid-dt", "Reuters", "yahoo_rss")
+    assert len(NewsDiscoveryAdapter.filter_and_deduplicate([bad_art], datetime(2026, 1, 1, tzinfo=timezone.utc))) == 1
+
+
+@pytest.mark.asyncio
+async def test_discovery_fetch_and_discover_all_end_to_end():
+    adapter = NewsDiscoveryAdapter(
+        finnhub_api_key="test-key",
+        enable_seekingalpha_rss=False,
+        enable_google_news_rss=False,
+        enable_talkmarkets=True,
+    )
+
+    def _cm(resp):
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        return cm
+
+    sem = __import__("asyncio").Semaphore(2)
+    mock_session = MagicMock()
+
+    resp_text = AsyncMock(status=200)
+    resp_text.text = AsyncMock(return_value="hello")
+    resp_json = AsyncMock(status=200)
+    resp_json.json = AsyncMock(return_value=[{"ok": True}])
+    resp_500 = AsyncMock(status=500)
+
+    mock_session.get.side_effect = [_cm(resp_text), _cm(resp_json), _cm(resp_500)]
+    assert await adapter._fetch(mock_session, sem, "https://example.com/1") == "hello"
+    assert await adapter._fetch(mock_session, sem, "https://example.com/2", as_json=True) == [{"ok": True}]
+    assert await adapter._fetch(mock_session, sem, "https://example.com/3") is None
+
+    mock_session.get.side_effect = aiohttp.ClientError("network down")
+    assert await adapter._fetch(mock_session, sem, "https://example.com/4") is None
+
+    # discover_all completo con _fetch mockeado (RSS + TalkMarkets + Finnhub)
+    rss_xml = """<?xml version="1.0"?><rss version="2.0"><channel><item>
+        <title>JPMorgan RSS story</title>
+        <link>https://finance.yahoo.com/news/jpm-rss-1</link>
+        <pubDate>Mon, 14 Dec 2026 13:15:00 +0000</pubDate>
+    </item></channel></rss>"""
+    tm_html = '<a href="/article/jpm-tm-1">JPMorgan TalkMarkets Analysis Story</a>'
+    fh_json = [
+        {
+            "headline": "JPMorgan Finnhub story",
+            "url": "https://www.reuters.com/jpm-fh-1",
+            "datetime": 1797254400,
+            "source": "Reuters",
+            "summary": "Summary",
+        }
+    ]
+
+    async def _fake_fetch(_session, _sem, url, params=None, as_json=False):
+        if as_json:
+            return fh_json
+        if "talkmarkets" in url:
+            return tm_html
+        return rss_xml
+
+    with patch.object(adapter, "_fetch", side_effect=_fake_fetch):
+        found = await adapter.discover_all(
+            tickers=["JPM"],
+            since_utc=datetime(2026, 12, 13, 0, 0, 0),  # naive datetime cubre conversión a UTC
+        )
+    assert len(found) == 3
+
+
+def test_etl_news_daily_edge_cases_benzinga_bronze_and_merge():
+    # extract_benzinga_articles_from_index_rows con JSON inválido, sin ticker, str link y max_per_ticker
+    rows = [
+        {"context": "{bad-json", "data": "{}"},
+        {
+            "context": json.dumps({"ticker": "JPM"}),
+            "data": "{bad-json",
+        },
+        {
+            "context": json.dumps({"ticker": "JPM"}),
+            "data": json.dumps(
+                {
+                    "links": "https://www.benzinga.com/markets/bank-stocks/26/12/64105255/jpmorgan-single-link"
+                }
+            ),
+        },
+        {
+            "context": json.dumps({"ticker": "GS"}),
+            "data": json.dumps(
+                {
+                    "links": [
+                        "https://www.benzinga.com/markets/bank-stocks/26/12/64105256/gs-link-one",
+                        "https://www.benzinga.com/markets/bank-stocks/26/12/64105257/gs-link-two",
+                    ]
+                }
+            ),
+        },
+    ]
+    extracted = extract_benzinga_articles_from_index_rows(rows, max_per_ticker=1)
+    assert len(extracted) == 2
+    assert {a.ticker for a in extracted} == {"JPM", "GS"}
+
+    # build_bronze_dataframe vacío y filtro total de ruido Citi
+    assert build_bronze_dataframe([], {}).empty
+    citi_noise = [
+        DiscoveredArticle("C", "C language guide", "https://example.com/c", "2026-12-14 13:00:00", "Blog", "yahoo_rss")
+    ]
+    assert build_bronze_dataframe(citi_noise, {}).empty
+
+    # merge_yearly_bronze con new_df vacío conserva existentes
+    existing = [
+        {col: ("2026-12-14 13:00:00" if col == "datetime" else "val") for col in BRONZE_COLUMNS}
+    ]
+    merged = DailyNewsETL.merge_yearly_bronze(existing, pd.DataFrame(columns=BRONZE_COLUMNS))
+    assert len(merged) == 1
+
+
+@pytest.mark.asyncio
+async def test_daily_news_etl_benzinga_corrupt_records_close_and_cli(monkeypatch: pytest.MonkeyPatch):
+    compactor = ParquetCompactor()
+    tfm_bucket: dict[str, bytes] = {}
+    scraper_bucket: dict[str, bytes] = {}
+
+    storage = AsyncMock()
+    storage.save = AsyncMock(side_effect=lambda key, body: tfm_bucket.__setitem__(key, body))
+    storage.get = AsyncMock(side_effect=lambda key: tfm_bucket[key])
+    storage.close = AsyncMock()
+
+    scraper_storage = AsyncMock()
+    scraper_storage.get = AsyncMock(side_effect=lambda key: scraper_bucket[key])
+    scraper_storage.close = AsyncMock()
+
+    bz_idx_key = "compacted-data/job_id=tfm-news-daily-benzinga-idx/part-0.parquet"
+    scraper_bucket[bz_idx_key] = compactor.compact(
+        [
+            {
+                "context": json.dumps({"ticker": "JPM"}),
+                "data": json.dumps(
+                    {"links": ["https://www.benzinga.com/markets/bank-stocks/26/12/64105299/jpmorgan-outlook"]}
+                ),
+            }
+        ],
+        compression="ZSTD",
+    )
+
+    body_key = "compacted-data/job_id=tfm-news-daily/part-0.parquet"
+    scraper_bucket[body_key] = compactor.compact(
+        [
+            {"url": "", "context": "{bad", "data": "{bad"},
+            {"url": "https://example.com/non-dict", "context": "{}", "data": json.dumps(["not", "a", "dict"])},
+            {
+                "url": "https://www.benzinga.com/markets/bank-stocks/26/12/64105299/jpmorgan-outlook",
+                "context": "{}",
+                "data": json.dumps(
+                    {
+                        "title": ["JPMorgan Official Outlook"],
+                        "body_text": ["JPMorgan Chase issued updated guidance for 2027 trading and lending. " * 3],
+                    }
+                ),
+            },
+        ],
+        compression="ZSTD",
+    )
+
+    discovery = AsyncMock()
+    discovery.discover_all = AsyncMock(return_value=[])
+
+    scraper_client = AsyncMock()
+    scraper_client.dispatch_tasks = AsyncMock(return_value={"status": "SUCCESS"})
+    scraper_client.wait_for_run = AsyncMock(
+        side_effect=[
+            {"status": "READY", "storage": {"parquet_files": [bz_idx_key]}},
+            {"status": "READY", "storage": {"parquet_files": [body_key]}},
+        ]
+    )
+
+    etl = DailyNewsETL(
+        discovery=discovery,
+        scraper_client=scraper_client,
+        storage=storage,
+        scraper_storage=scraper_storage,
+        compactor=compactor,
+    )
+    res = await etl.run(
+        tickers=["JPM"],
+        run_id="news-bz-1",
+        target_date="2026-12-14",
+        enable_benzinga=True,
+        poll_interval_s=0.01,
+    )
+    assert res["status"] == "SUCCESS"
+    assert res["rows_saved"] == 1
+    await etl.close()
+    storage.close.assert_awaited_once()
+    scraper_storage.close.assert_awaited_once()
+
+    # CLI _parse_args y _async_main
+    monkeypatch.setattr("sys.argv", ["etl_news_daily", "--dry-run", "--no-benzinga"])
+    args = _parse_args()
+    assert args.dry_run is True and args.no_benzinga is True
+
+    fake_etl = MagicMock()
+    fake_etl.run = AsyncMock(return_value={"status": "DRY_RUN"})
+    fake_etl.close = AsyncMock()
+    with patch("articulos.daily.etl_news_daily.DailyNewsETL", return_value=fake_etl):
+        await _async_main(args)
+    fake_etl.run.assert_awaited_once()
+    fake_etl.close.assert_awaited_once()

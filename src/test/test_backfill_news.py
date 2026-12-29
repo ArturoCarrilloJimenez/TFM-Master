@@ -4,9 +4,16 @@ from dataclasses import asdict
 import json
 from unittest.mock import AsyncMock, MagicMock, patch
 
+import aiohttp
 import pytest
 
-from articulos.daily.backfill_news import NewsBackfillETL, build_date_windows
+from articulos.daily.backfill_news import (
+    NewsBackfillETL,
+    _async_main,
+    _google_news_window_query,
+    _parse_args,
+    build_date_windows,
+)
 from articulos.daily.discovery import DiscoveredArticle
 from infrastructure.compaction.parquet import ParquetCompactor
 
@@ -196,3 +203,190 @@ async def test_backfill_dispatch_excludes_blocked_publishers_and_resumes():
     by_url = {t.url: t for t in dispatched_tasks}
     assert by_url["https://finnhub.io/api/news?id=2"].parser_type == "static_css"
     assert by_url["https://finnhub.io/api/news?id=4"].parser_type == "dynamic_playwright"
+
+
+def test_google_news_window_query_short_and_long_ticker():
+    q_c = _google_news_window_query("C", "2026-01-01", "2026-01-07")
+    q_jpm = _google_news_window_query("JPM", "2026-01-01", "2026-01-07")
+    assert "Citigroup" in q_c
+    assert "after%3A2026-01-01" in q_c
+    assert "before%3A2026-01-08" in q_c
+    assert "JPM+stock" in q_jpm
+
+
+@pytest.mark.asyncio
+async def test_fetch_finnhub_window_handles_200_429_500_and_errors():
+    etl = NewsBackfillETL(finnhub_api_key="test-key")
+
+    def _cm(resp):
+        cm = MagicMock()
+        cm.__aenter__ = AsyncMock(return_value=resp)
+        cm.__aexit__ = AsyncMock(return_value=None)
+        return cm
+
+    # 429 -> 200 OK
+    resp_429 = AsyncMock(status=429)
+    resp_ok = AsyncMock(status=200)
+    resp_ok.json = AsyncMock(
+        return_value=[
+            {
+                "headline": "JPMorgan Q2 update",
+                "url": "https://www.reuters.com/jpm-q2",
+                "datetime": 1775000000,
+                "source": "Reuters",
+                "summary": "Summary",
+            }
+        ]
+    )
+    mock_session = MagicMock()
+    mock_session.get.side_effect = [_cm(resp_429), _cm(resp_ok)]
+
+    with patch("asyncio.sleep", new=AsyncMock()):
+        arts = await etl._fetch_finnhub_window(mock_session, "JPM", "2026-04-01", "2026-04-07")
+    assert len(arts) == 1
+    assert arts[0].publisher == "Reuters"
+
+    # HTTP 500 -> []
+    resp_500 = AsyncMock(status=500)
+    mock_session.get.side_effect = [_cm(resp_500)]
+    arts_500 = await etl._fetch_finnhub_window(mock_session, "JPM", "2026-04-01", "2026-04-07")
+    assert arts_500 == []
+
+    # ClientError en los 3 intentos -> []
+    mock_session.get.side_effect = aiohttp.ClientError("boom")
+    with patch("asyncio.sleep", new=AsyncMock()):
+        arts_err = await etl._fetch_finnhub_window(mock_session, "JPM", "2026-04-01", "2026-04-07")
+    assert arts_err == []
+
+
+@pytest.mark.asyncio
+async def test_fetch_google_window_handles_500_and_client_error():
+    etl = NewsBackfillETL(finnhub_api_key="test-key")
+
+    cm_500 = MagicMock()
+    cm_500.__aenter__ = AsyncMock(return_value=AsyncMock(status=500))
+    cm_500.__aexit__ = AsyncMock(return_value=None)
+
+    mock_session = MagicMock()
+    mock_session.get.side_effect = [cm_500]
+    assert await etl._fetch_google_window(mock_session, "JPM", "2026-03-01", "2026-03-07") == []
+
+    mock_session.get.side_effect = aiohttp.ClientError("timeout")
+    with patch("asyncio.sleep", new=AsyncMock()):
+        assert await etl._fetch_google_window(mock_session, "JPM", "2026-03-01", "2026-03-07") == []
+
+
+@pytest.mark.asyncio
+async def test_backfill_discover_saves_checkpoint_and_validates_key():
+    compactor = ParquetCompactor()
+    tfm_bucket: dict[str, bytes] = {}
+    storage = AsyncMock()
+    storage.save = AsyncMock(side_effect=lambda key, body: tfm_bucket.__setitem__(key, body))
+    storage.close = AsyncMock()
+    scraper_storage = AsyncMock()
+    scraper_storage.close = AsyncMock()
+
+    etl_no_key = NewsBackfillETL(
+        finnhub_api_key="",
+        scraper_client=AsyncMock(),
+        storage=storage,
+        scraper_storage=scraper_storage,
+        compactor=compactor,
+    )
+    with pytest.raises(ValueError, match="FINNHUB_API_KEY"):
+        await etl_no_key.discover("2026-01-01", "2026-01-07")
+
+    etl = NewsBackfillETL(
+        finnhub_api_key="test-key",
+        scraper_client=AsyncMock(),
+        storage=storage,
+        scraper_storage=scraper_storage,
+        compactor=compactor,
+        finnhub_delay_s=0.01,
+        google_delay_s=0.01,
+    )
+
+    fh_articles = [
+        DiscoveredArticle("JPM", "In range", "https://reuters.com/in", "2026-01-03 12:00:00", "Reuters", "finnhub_api", "s", True),
+        DiscoveredArticle("JPM", "After end", "https://reuters.com/after", "2026-02-01 12:00:00", "Reuters", "finnhub_api", "s", True),
+        DiscoveredArticle("JPM", "Bad date", "https://reuters.com/bad", "not-a-date", "Reuters", "finnhub_api", "s", True),
+    ]
+    g_articles = [
+        DiscoveredArticle("JPM", "Google headline", "https://news.google.com/1", "2026-01-04 10:00:00", "Reuters", "google_news_rss", "", False),
+    ]
+
+    with (
+        patch.object(etl, "_fetch_finnhub_window", new=AsyncMock(return_value=fh_articles)),
+        patch.object(etl, "_fetch_google_window", new=AsyncMock(return_value=g_articles)),
+        patch("asyncio.sleep", new=AsyncMock()),
+    ):
+        res = await etl.discover(
+            start_date="2026-01-01",
+            end_date="2026-01-07",
+            tickers=["JPM"],
+            step_days=7,
+            include_google_news=True,
+            year=2026,
+        )
+
+    assert res["status"] == "SUCCESS"
+    assert res["discovered_count"] == 3
+    assert res["scrapeable_rows"] == 2
+    assert NewsBackfillETL.checkpoint_key(2026) in tfm_bucket
+
+    await etl.close()
+    storage.close.assert_awaited_once()
+    scraper_storage.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_backfill_dispatch_max_urls_and_empty_resume():
+    compactor = ParquetCompactor()
+    tfm_bucket: dict[str, bytes] = {}
+    storage = AsyncMock()
+    storage.get = AsyncMock(side_effect=lambda key: tfm_bucket[key])
+    storage.close = AsyncMock()
+
+    scraper_storage = AsyncMock()
+    scraper_storage.list_keys = AsyncMock(return_value=[])
+    scraper_storage.close = AsyncMock()
+
+    discovered = [
+        DiscoveredArticle("JPM", "One", "https://finnhub.io/api/news?id=10", "2026-01-05 12:00:00", "Yahoo", "finnhub_api", "", True),
+        DiscoveredArticle("JPM", "Two", "https://finnhub.io/api/news?id=11", "2026-01-05 12:05:00", "Yahoo", "finnhub_api", "", True),
+    ]
+    tfm_bucket[NewsBackfillETL.checkpoint_key(2026)] = compactor.compact([asdict(a) for a in discovered], compression="ZSTD")
+
+    scraper_client = AsyncMock()
+    scraper_client.dispatch_tasks = AsyncMock(return_value={"status": "SUCCESS", "accepted_tasks": 1})
+
+    etl = NewsBackfillETL(
+        finnhub_api_key="test-key",
+        scraper_client=scraper_client,
+        storage=storage,
+        scraper_storage=scraper_storage,
+        compactor=compactor,
+    )
+    res = await etl.dispatch(year=2026, max_urls=1, resume=True)
+    assert res["unique_urls_dispatched"] == 1
+    assert res["skipped_already_scraped"] == 0
+
+
+@pytest.mark.asyncio
+async def test_backfill_cli_parse_args_and_async_main(monkeypatch: pytest.MonkeyPatch):
+    for step in ("discover", "dispatch", "consolidate"):
+        monkeypatch.setattr("sys.argv", ["backfill_news", "--step", step, "--year", "2026"])
+        args = _parse_args()
+        assert args.step == step
+
+        fake_etl = MagicMock()
+        fake_etl.discover = AsyncMock(return_value={"status": "SUCCESS"})
+        fake_etl.dispatch = AsyncMock(return_value={"status": "SUCCESS"})
+        fake_etl.consolidate = AsyncMock(return_value={"status": "SUCCESS"})
+        fake_etl.close = AsyncMock()
+
+        with patch("articulos.daily.backfill_news.NewsBackfillETL", return_value=fake_etl):
+            await _async_main(args)
+
+        getattr(fake_etl, step).assert_awaited_once()
+        fake_etl.close.assert_awaited_once()
