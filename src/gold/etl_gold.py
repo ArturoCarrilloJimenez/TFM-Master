@@ -1196,6 +1196,13 @@ class GoldETL:
 
 
 async def run_gold_pipeline(
+    stocks_silver_key: str = DEFAULT_SILVER_STOCKS_S3_KEY,
+    macro_silver_key: str = DEFAULT_SILVER_MACRO_S3_KEY,
+    alfred_silver_key: str = DEFAULT_SILVER_ALFRED_S3_KEY,
+    sec_8k_silver_key: str = DEFAULT_SILVER_SEC_8K_S3_KEY,
+    sec_10k_10q_silver_key: str = DEFAULT_SILVER_SEC_10K_10Q_S3_KEY,
+    articulos_silver_key: str = DEFAULT_SILVER_ARTICULOS_S3_KEY,
+    gold_s3_key: str = DEFAULT_GOLD_S3_KEY,
     cutoff_time: str = DEFAULT_CUTOFF_TIME,
     start_year: int = DEFAULT_START_YEAR,
     end_year: int = DEFAULT_END_YEAR,
@@ -1204,12 +1211,28 @@ async def run_gold_pipeline(
 ) -> dict[str, Any]:
     """Punto de entrada asíncrono para ejecutar la ETL Gold."""
     etl = GoldETL()
+    local_path = (
+        (
+            DEFAULT_GOLD_LOCAL_PATH
+            if gold_s3_key == DEFAULT_GOLD_S3_KEY
+            else Path("data") / Path(gold_s3_key).name
+        )
+        if save_local
+        else None
+    )
     try:
         return await etl.ejecutar(
+            stocks_silver_key=stocks_silver_key,
+            macro_silver_key=macro_silver_key,
+            alfred_silver_key=alfred_silver_key,
+            sec_8k_silver_key=sec_8k_silver_key,
+            sec_10k_10q_silver_key=sec_10k_10q_silver_key,
+            articulos_silver_key=articulos_silver_key,
+            gold_s3_key=gold_s3_key,
             cutoff_time=cutoff_time,
             start_year=start_year,
             end_year=end_year,
-            gold_local_path=DEFAULT_GOLD_LOCAL_PATH if save_local else None,
+            gold_local_path=local_path,
             dry_run=dry_run,
         )
     finally:
@@ -1220,6 +1243,21 @@ def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="ETL Gold: unifica las 5 fuentes Silver en gold/market_sentiment_2010_2023.parquet."
     )
+    parser.add_argument("--stocks-silver-key", default=DEFAULT_SILVER_STOCKS_S3_KEY, help="Clave R2 Silver de stocks.")
+    parser.add_argument("--macro-silver-key", default=DEFAULT_SILVER_MACRO_S3_KEY, help="Clave R2 Silver de macro.")
+    parser.add_argument("--alfred-silver-key", default=DEFAULT_SILVER_ALFRED_S3_KEY, help="Clave R2 Silver de ALFRED.")
+    parser.add_argument("--sec-8k-silver-key", default=DEFAULT_SILVER_SEC_8K_S3_KEY, help="Clave R2 Silver de SEC 8-K.")
+    parser.add_argument(
+        "--sec-10k-10q-silver-key",
+        default=DEFAULT_SILVER_SEC_10K_10Q_S3_KEY,
+        help="Clave R2 Silver de SEC 10-K/10-Q.",
+    )
+    parser.add_argument(
+        "--articulos-silver-key",
+        default=DEFAULT_SILVER_ARTICULOS_S3_KEY,
+        help="Clave R2 Silver de noticias/artículos.",
+    )
+    parser.add_argument("--gold-s3-key", default=DEFAULT_GOLD_S3_KEY, help="Clave R2 destino de Capa Gold.")
     parser.add_argument("--cutoff-time", default=DEFAULT_CUTOFF_TIME, help="Hora de corte pre-apertura ET (HH:MM).")
     parser.add_argument("--start-year", type=int, default=DEFAULT_START_YEAR, help="Año inicio Gold (inclusive).")
     parser.add_argument("--end-year", type=int, default=DEFAULT_END_YEAR, help="Año fin Gold (inclusive).")
@@ -1233,6 +1271,13 @@ def main() -> None:
     args = _parse_args()
     res = asyncio.run(
         run_gold_pipeline(
+            stocks_silver_key=args.stocks_silver_key,
+            macro_silver_key=args.macro_silver_key,
+            alfred_silver_key=args.alfred_silver_key,
+            sec_8k_silver_key=args.sec_8k_silver_key,
+            sec_10k_10q_silver_key=args.sec_10k_10q_silver_key,
+            articulos_silver_key=args.articulos_silver_key,
+            gold_s3_key=args.gold_s3_key,
             cutoff_time=args.cutoff_time,
             start_year=args.start_year,
             end_year=args.end_year,
