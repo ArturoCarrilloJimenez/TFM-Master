@@ -336,6 +336,13 @@ async def process_data(
 
 def _parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="ETL Silver Unificado: Categorización + Sentimiento Claude.")
+    parser.add_argument("--input-s3-key", default=DEFAULT_INPUT_S3_KEY, help="Clave R2 Bronze de entrada.")
+    parser.add_argument("--output-s3-key", default=DEFAULT_OUTPUT_S3_KEY, help="Clave R2 Silver de salida.")
+    parser.add_argument(
+        "--categorized-s3-key",
+        default=DEFAULT_CATEGORIZED_S3_KEY,
+        help="Clave R2 para el checkpoint intermedio categorizado.",
+    )
     parser.add_argument("--step", choices=["all", "prepare", "submit", "collect"], default="all")
     parser.add_argument("--mode", choices=["auto", "batch", "realtime"], default="auto")
     parser.add_argument("--dry-run", action="store_true", help="Calcula hashes y coste sin llamar a Anthropic.")
@@ -349,8 +356,23 @@ def _parse_args() -> argparse.Namespace:
 
 if __name__ == "__main__":
     args = _parse_args()
+    local_backup = (
+        DEFAULT_LOCAL_OUTPUT_PATH
+        if args.output_s3_key == DEFAULT_OUTPUT_S3_KEY
+        else Path("data") / Path(args.output_s3_key).name
+    )
+    ckpt_path = (
+        DEFAULT_CHECKPOINT_PATH
+        if args.categorized_s3_key == DEFAULT_CATEGORIZED_S3_KEY
+        else Path("data") / Path(args.categorized_s3_key).name
+    )
     asyncio.run(
         process_data(
+            input_s3_key=args.input_s3_key,
+            output_s3_key=args.output_s3_key,
+            local_backup_path=local_backup,
+            checkpoint_path=ckpt_path,
+            categorized_s3_key=args.categorized_s3_key,
             step=args.step,
             mode=args.mode,
             dry_run=args.dry_run,

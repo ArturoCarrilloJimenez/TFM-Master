@@ -7,6 +7,7 @@ Genera dos datasets enlazables por 'accession_number':
 2. Anexos/Exhibits descargados (exhibits_target_key, ej. raw/sec/8k-exhibits-2010-2023.parquet).
 """
 
+import argparse
 import asyncio
 from datetime import datetime, timedelta, timezone
 import json
@@ -289,5 +290,24 @@ class ETLProcesRawData8K:
         return asyncio.run(self.run())
 
 
+def _parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="ETL consolidación SEC 8-K y anexos EX-* desde el scraper a R2.")
+    parser.add_argument("--job-id", default="sec-8k-2010-01-01-to-2023-12-31", help="job_id del scraper.")
+    parser.add_argument("--target-key", default="raw/sec/8k-2010-2023.parquet", help="Clave S3/R2 destino de ítems 8-K.")
+    parser.add_argument(
+        "--exhibits-target-key",
+        default="raw/sec/8k-exhibits-2010-2023.parquet",
+        help="Clave S3/R2 destino de anexos EX-*.",
+    )
+    parser.add_argument("--days-window", type=int, default=7, help="Ventana en días para buscar partes compactadas.")
+    return parser.parse_args()
+
+
 if __name__ == "__main__":
-    ETLProcesRawData8K().ejecutar()
+    args = _parse_args()
+    ETLProcesRawData8K(
+        job_id=args.job_id,
+        target_key=args.target_key,
+        exhibits_target_key=args.exhibits_target_key,
+        days_window=args.days_window,
+    ).ejecutar()

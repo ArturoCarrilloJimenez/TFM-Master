@@ -39,3 +39,5 @@ data
 *.synctex.gz
 *.toc
 *.xdv
+
+catboost_info
