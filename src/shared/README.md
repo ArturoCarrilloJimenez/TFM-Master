@@ -15,7 +15,7 @@ flowchart TD
         A2["src/mercado/ (Bronze & Silver Stocks + Macro)"]
         A3["src/sec/ (SEC EDGAR Adapter, ETL 8-K & Clasificador)"]
         A4["src/infrastructure/ (Storage, Compaction & Scraper)"]
-        A5["scripts/ & src/notebooks/ (Figuras Memoria & EDA)"]
+        A5["scripts/ & src/notebooks/ (Figuras Memoria, EDA & Modelos)"]
     end
 
     subgraph Shared ["src/shared/ (Recursos Transversales)"]
@@ -24,18 +24,20 @@ flowchart TD
         I["ids.py<br/><b>IDs & Hashes SHA-256</b><br/>(record_id, cat_hash, input_hash)"]
         C["parquet_cache.py<br/><b>Caché Dual Parquet ZSTD</b><br/>(Disco Local + Cloudflare R2)"]
         P["plot_style.py<br/><b>Estilo Editorial Memoria</b><br/>(Paleta, Tipografía, PDF/PNG 300 DPI)"]
+        QE["quantile_eval.py<br/><b>Evaluación Cuantílica & PIT</b><br/>(Winkler, Pinball, WF, Bootstrap)"]
+        QP["quantile_pipeline.py<br/><b>Escaladores, Calibración & Ensembles</b><br/>(S00-S10, CQR Causal, Export OOF)"]
     end
 
     A1 --> L & T & I & C
     A2 --> L & T
     A3 --> L & T
     A4 --> L
-    A5 --> T & P
+    A5 --> T & P & QE & QP
 
     classDef consumer fill:#1E293B,stroke:#38BDF8,stroke-width:2px,color:#F8FAFC;
     classDef shared fill:#064E3B,stroke:#10B981,stroke-width:2px,color:#F8FAFC;
     class A1,A2,A3,A4,A5 consumer;
-    class L,T,I,C,P shared;
+    class L,T,I,C,P,QE,QP shared;
 ```
 
 ---
@@ -135,6 +137,29 @@ Orquesta la lectura/escritura resiliente con *fallback* automático entre disco 
 ### 5. Estilo Editorial Unificado para Figuras (`plot_style.py`)
 
 Alinea todas las gráficas de Matplotlib/Seaborn generadas para la memoria LaTeX (`docs/memoria/main.tex`) con una única paleta cromática institucional (`COLORES_TEMA`, `PALETA_BANCOS`), tipografía `Segoe UI`, dimensiones estándar (`FIGSIZE_SINGLE`, `FIGSIZE_DOUBLE`) y exportación vectorial `.pdf` + `.png` a `300 DPI` (`aplicar_estilo_memoria()`).
+
+---
+
+### 6. Evaluación Cuantílica, Validación PIT y Bootstrap Temporal (`quantile_eval.py`)
+
+Proporciona el motor agnóstico al modelo para validar contratos `Gold` / PIT, generar particiones Walk-Forward y evaluar predicciones cuantílicas OOF con reproducibilidad exacta entre notebooks (`01_exp_lightgbm.ipynb`, `02_exp_catboost.ipynb` y futuros algoritmos):
+
+* **Contrato PIT y Walk-Forward:** `validar_contrato_gold_pit()`, `generar_splits_walk_forward()`.
+* **Métricas de intervalos:** `pinball_loss()`, `winkler_score()`, `metricas_bloque()`, `evaluar_oof()` (global, por banco, por año y por régimen mediante `event_mask()` y `unir_contexto_oof()`).
+* **Integridad y fingerprints OOF:** `validar_oof()`, `sorted_oof()`, `validar_oof_compatibles()`, `fingerprint_oof()`, `oof_fingerprints()`.
+* **Diagnósticos de cobertura y significancia estadística:** `diagnosticos_calibracion_por_banco()` (Kupiec y Christoffersen), `bootstrap_bloques_pareados()`, `evaluar_significancia_panel()`, `obtener_o_calcular_bootstrap_pareado()`.
+
+---
+
+### 7. Escaladores Adaptativos, Calibración Causal y Esquema de Ensembles (`quantile_pipeline.py`)
+
+Centraliza las transformaciones del target y el almacenamiento estandarizado de predicciones OOF de forma independiente del algoritmo predictivo:
+
+* **Escaladores adaptativos (`S00–S10`):** `vix_diario()`, `vix_banco()`, `parkinson_diario()`, `calcular_factor_escala()`, `aplicar_escala_target()`, `revertir_escala_cuantiles()`.
+* **Calibración causal de intervalos:** `aplicar_calibracion_causal()` (variantes simétrica, asimétrica y condicionada a régimen, con warm-up explícito y registro de cruces/ensanchamientos).
+* **Persistencia común para ensembles:** `exportar_oof_ensemble()` y `cargar_oof_ensemble()` bajo `data/experiments/ensemble/` con esquema unificado de metadatos PIT, cuantiles originales/calibrados, escalador, estado de warm-up e indicadores de régimen.
+
+> Las pruebas de regresión de `quantile_eval.py` y `quantile_pipeline.py` residen en `src/test/test_quantile_modules.py`.
 
 ---
 

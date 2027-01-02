@@ -37,6 +37,7 @@ dev = [
     "sentencepiece>=0.2.3",
     "en-core-web-sm",
     "google-genai>=3.6.1",
+    "optuna>=5.1.0",
 ]
 
 
